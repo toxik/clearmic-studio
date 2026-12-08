@@ -72,6 +72,14 @@ PRESETS = {
         "use_voxlock": True,
         "algo_ms": 85.3,
     },
+    "natural_low": {
+        "label": "Natural Low Delay 1-Pass (~74 ms)",
+        "lookahead": 0,
+        "block_frames": 2,
+        "passes": 1,
+        "use_voxlock": True,
+        "algo_ms": 65.3,
+    },
     "denoise_only": {
         "label": "Denoise Only (~62 ms)",
         "lookahead": 2,

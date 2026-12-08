@@ -8,16 +8,23 @@ struct PresetOption: Identifiable {
     let id: String
     let title: String
     let latency: String
+    /// The delay with the two models side by side. Nil for a mode with one model.
+    var parallelLatency: String? = nil
     let summary: String
     /// What the engine runs for this mode, shown as the tile's tooltip.
     let detail: String
+
+    func delayText(parallel: Bool) -> String {
+        parallel ? (parallelLatency ?? latency) : latency
+    }
 }
 
 let kPresets: [PresetOption] = [
     PresetOption(
         id: "studio_call",
         title: "Studio call",
-        latency: "95 ms",
+        latency: "94 ms",
+        parallelLatency: "61 ms",
         summary: "Strongest removal of other voices.",
         detail: "Three VoxLock passes with look-ahead."
     ),
@@ -25,13 +32,15 @@ let kPresets: [PresetOption] = [
         id: "ultra_low",
         title: "Low delay",
         latency: "74 ms",
+        parallelLatency: "41 ms",
         summary: "Shortest delay with voice lock.",
         detail: "Two VoxLock passes, no look-ahead."
     ),
     PresetOption(
         id: "natural",
         title: "Natural",
-        latency: "95 ms",
+        latency: "94 ms",
+        parallelLatency: "61 ms",
         summary: "Lightest touch on your voice.",
         detail: "One VoxLock pass with look-ahead."
     ),
@@ -39,6 +48,7 @@ let kPresets: [PresetOption] = [
         id: "natural_low",
         title: "Natural, low delay",
         latency: "74 ms",
+        parallelLatency: "41 ms",
         summary: "Light touch with a shorter delay.",
         detail: "One VoxLock pass, no look-ahead."
     ),
@@ -46,13 +56,14 @@ let kPresets: [PresetOption] = [
         id: "natural_dfn",
         title: "Natural, light",
         latency: "64 ms",
+        parallelLatency: "34 ms",
         summary: "Shortest delay. Smaller noise model.",
         detail: "DeepFilterNet3 on the processor, then one VoxLock pass."
     ),
     PresetOption(
         id: "denoise_only",
         title: "Noise removal",
-        latency: "62 ms",
+        latency: "61 ms",
         summary: "Removes noise, keeps every voice.",
         detail: "Inworld 48 kHz denoiser only, no VoxLock."
     ),
@@ -98,6 +109,7 @@ struct ContentView: View {
     @AppStorage(kMenuBarModeKey) private var menuBarMode: Bool = false
     @AppStorage("largeBlocks") private var largeBlocks: Bool = false
     @AppStorage("keepGPUFast") private var keepGPUFast: Bool = false
+    @AppStorage("parallelModels") private var parallelModels: Bool = false
     @AppStorage(CoreAudioBridge.spareMaxKey) private var spareMaxMs: Int = CoreAudioBridge.spareMaxDefaultMs
 
     @State private var isRunning: Bool = false
@@ -121,7 +133,7 @@ struct ContentView: View {
                 daemon: daemon,
                 isRunning: isRunning,
                 bypassed: isRunning && bypass,
-                idleDelay: selectedPreset.latency
+                idleDelay: selectedPreset.delayText(parallel: parallelModels)
             )
             devicesSection
             modeSection
@@ -410,7 +422,7 @@ struct ContentView: View {
                                     .font(Typo.title)
                                     .foregroundStyle(Palette.ink)
                                 Spacer(minLength: Space.s1)
-                                Text(opt.latency)
+                                Text(opt.delayText(parallel: parallelModels))
                                     .font(Typo.figure)
                                     .foregroundStyle(active ? Palette.ink : Palette.muted)
                             }
@@ -425,7 +437,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(TileButtonStyle(selected: active))
                     .help(opt.detail)
-                    .accessibilityLabel("\(opt.title), \(opt.latency) delay. \(opt.summary)")
+                    .accessibilityLabel("\(opt.title), \(opt.delayText(parallel: parallelModels)) delay. \(opt.summary)")
                     .accessibilityAddTraits(active ? .isSelected : [])
                 }
             }
@@ -438,6 +450,18 @@ struct ContentView: View {
     private var performanceSection: some View {
         VStack(alignment: .leading, spacing: Space.s3) {
             SectionLabel("Performance")
+            Toggle(isOn: $parallelModels) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Run the two models side by side").font(Typo.strong)
+                    Text("About 30 ms less delay. Other voices can come through a little more.")
+                        .font(Typo.caption)
+                        .foregroundStyle(Palette.muted)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .onChange(of: parallelModels) { pushConfig() }
+            .help("The voice lock gets the microphone audio, and not the output of the noise model. The delay is then the larger of the two model delays, not their sum. This has no effect on Denoise Only.")
             Toggle(isOn: $largeBlocks) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Use 40 ms blocks").font(Typo.strong)
@@ -639,7 +663,8 @@ struct ContentView: View {
             outputGain: outputGain,
             bypass: bypass,
             largeBlocks: largeBlocks,
-            keepGPUFast: keepGPUFast
+            keepGPUFast: keepGPUFast,
+            parallel: parallelModels
         )
     }
 

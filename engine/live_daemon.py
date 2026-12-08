@@ -49,14 +49,19 @@ import speech_gate
 import voxlock_mlx
 
 
+# The delays are measured with speech through the full engine, for each layout and
+# block size. They are not sums of the model delays.
 PRESETS = {
     "studio_call": {
-        "label": "Studio Call (~95 ms)",
+        "label": "Studio Call (~94 ms)",
         "lookahead": 2,
         "block_frames": 2,
         "passes": 3,
         "use_voxlock": True,
-        "algo_ms": 85.3,
+        "algo_ms": 94.0,
+        "algo_ms_large": 110.0,
+        "algo_ms_parallel": 61.4,
+        "algo_ms_parallel_large": 81.4,
     },
     "ultra_low": {
         "label": "Ultra-Low (~74 ms)",
@@ -64,15 +69,21 @@ PRESETS = {
         "block_frames": 2,
         "passes": 2,
         "use_voxlock": True,
-        "algo_ms": 65.3,
+        "algo_ms": 74.0,
+        "algo_ms_large": 94.0,
+        "algo_ms_parallel": 41.4,
+        "algo_ms_parallel_large": 61.4,
     },
     "natural": {
-        "label": "Natural 1-Pass (~95 ms)",
+        "label": "Natural 1-Pass (~94 ms)",
         "lookahead": 2,
         "block_frames": 2,
         "passes": 1,
         "use_voxlock": True,
-        "algo_ms": 85.3,
+        "algo_ms": 94.0,
+        "algo_ms_large": 110.0,
+        "algo_ms_parallel": 61.4,
+        "algo_ms_parallel_large": 81.4,
     },
     "natural_low": {
         "label": "Natural Low Delay 1-Pass (~74 ms)",
@@ -80,7 +91,10 @@ PRESETS = {
         "block_frames": 2,
         "passes": 1,
         "use_voxlock": True,
-        "algo_ms": 65.3,
+        "algo_ms": 74.0,
+        "algo_ms_large": 94.0,
+        "algo_ms_parallel": 41.4,
+        "algo_ms_parallel_large": 61.4,
     },
     "natural_dfn": {
         # DeepFilterNet3 in place of the Inworld model: less delay and no load on the
@@ -92,14 +106,18 @@ PRESETS = {
         "passes": 1,
         "use_voxlock": True,
         "algo_ms": 64.0,
+        "algo_ms_large": 80.0,
+        "algo_ms_parallel": 34.0,
+        "algo_ms_parallel_large": 50.0,
     },
     "denoise_only": {
-        "label": "Denoise Only (~62 ms)",
+        "label": "Denoise Only (~61 ms)",
         "lookahead": 2,
         "block_frames": 2,
         "passes": 0,
         "use_voxlock": False,
         "algo_ms": 61.3,
+        "algo_ms_large": 81.3,
     },
 }
 
@@ -132,7 +150,8 @@ DIRECT_RESAMPLE = os.environ.get("CLEARMIC_DIRECT_RESAMPLE", "1") == "1"
 # In the serial layout the voice lock gets the output of the noise model, so the
 # delays of the two models add. In the parallel layout both models get the mic
 # audio, and the engine delay is the larger of the two delays. The voice lock then
-# hears the noise of the mic, so its output is not equal. Set CLEARMIC_PARALLEL=1 to use it.
+# hears the noise of the mic, so its output is not equal. The app sets this with the
+# `parallel` field of the configure command. CLEARMIC_PARALLEL=1 sets the start value.
 PARALLEL = os.environ.get("CLEARMIC_PARALLEL", "0") == "1"
 
 
@@ -191,6 +210,7 @@ class LiveBroadcastProcessor:
         self.studio_eq = True
         self.large_blocks = False
         self.keep_gpu_fast = False
+        self.parallel = PARALLEL
         self.speech_gate_enabled = True
         self.bypass = False
         self.gate_gamma = 1.6
@@ -367,9 +387,9 @@ class LiveBroadcastProcessor:
         self.clean48_fifo = np.zeros(0, dtype=np.float32)
         # Parallel layout: the two paths must agree in time, sample for sample. The stream of
         # DeepFilterNet3 gives its audio 480 samples late in its own output. The voice lock
-        # path and the Inworld stream do not. So the voice lock path gets 480 samples of
-        # silence at the start when DeepFilterNet3 is the noise model.
-        lead = 480 if (PARALLEL and cfg.get("denoiser") == "dfn3") else 0
+        # path and the Inworld stream do not (each path measured alone). So the voice lock path
+        # gets 480 samples of silence at the start when DeepFilterNet3 is the noise model.
+        lead = 480 if (self.parallel and cfg.get("denoiser") == "dfn3") else 0
         self.target48_fifo = np.zeros(lead, dtype=np.float32)
         self.out_fifo = np.zeros(0, dtype=np.float32)
         self.in_agc_env = 0.08  # gentle causal input leveler for quiet mics
@@ -387,11 +407,15 @@ class LiveBroadcastProcessor:
         bypass: bool | None = None,
         large_blocks: bool | None = None,
         keep_gpu_fast: bool | None = None,
+        parallel: bool | None = None,
     ) -> None:
         with self.lock:
             need_reset = False
             if keep_gpu_fast is not None:
                 self.keep_gpu_fast = bool(keep_gpu_fast)
+            if parallel is not None and bool(parallel) != self.parallel:
+                self.parallel = bool(parallel)
+                need_reset = True
             if large_blocks is not None and bool(large_blocks) != self.large_blocks:
                 self.large_blocks = bool(large_blocks)
                 need_reset = True
@@ -483,7 +507,7 @@ class LiveBroadcastProcessor:
                             self.vad_gate.feed_16k(y16_vad)
                     out_seg = self.bq_master.process(y48)
                     self.out_fifo = np.concatenate([self.out_fifo, out_seg])
-                elif not PARALLEL:
+                elif not self.parallel:
                     self.clean48_fifo = np.concatenate([self.clean48_fifo, y48])
                     y16_in = self.down_rs.resample_chunk(y48, last=False)
                     if len(y16_in):
@@ -502,7 +526,7 @@ class LiveBroadcastProcessor:
                                     self.clean48_fifo = self.clean48_fifo[n:]
                                 self._mix_bands(y48_t, y48_a)
 
-            if self.use_voxlock and PARALLEL:
+            if self.use_voxlock and self.parallel:
                 # The voice lock gets the mic audio, not the output of the noise model.
                 if len(y48):
                     self.clean48_fifo = np.concatenate([self.clean48_fifo, y48])
@@ -550,7 +574,9 @@ class LiveBroadcastProcessor:
                     y_out = np.zeros(n_req, dtype=np.float32)
 
             compute_ms = (time.perf_counter() - t0) * 1000.0
-            algo_ms = PRESETS[self.preset_id]["algo_ms"] + (20.0 if self.large_blocks else 0.0)
+            cfg_now = PRESETS[self.preset_id]
+            key = "algo_ms_parallel" if (self.parallel and cfg_now["use_voxlock"]) else "algo_ms"
+            algo_ms = cfg_now[key + "_large" if self.large_blocks else key]
             return y_out, {
                 "in_rms": in_rms,
                 "out_rms": float(np.sqrt(np.mean(y_out * y_out) + 1e-12)),
@@ -634,6 +660,7 @@ def main() -> None:
                     bypass=msg.get("bypass"),
                     large_blocks=msg.get("large_blocks"),
                     keep_gpu_fast=msg.get("keep_gpu_fast"),
+                    parallel=msg.get("parallel"),
                 )
                 emit({
                     "event": "configured",

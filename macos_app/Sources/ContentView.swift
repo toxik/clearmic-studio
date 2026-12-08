@@ -43,6 +43,13 @@ let kPresets: [PresetOption] = [
         detail: "One VoxLock pass, no look-ahead."
     ),
     PresetOption(
+        id: "natural_light",
+        title: "Natural, light load",
+        latency: "94 ms",
+        summary: "Light touch that needs less processor time.",
+        detail: "One VoxLock pass, no look-ahead, 40 ms blocks."
+    ),
+    PresetOption(
         id: "denoise_only",
         title: "Noise removal",
         latency: "62 ms",

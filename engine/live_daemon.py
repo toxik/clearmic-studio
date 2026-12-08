@@ -118,6 +118,11 @@ def recv_exact(conn: socket.socket, n: int) -> bytes | None:
 DIRECT_RESAMPLE = os.environ.get("CLEARMIC_DIRECT_RESAMPLE", "0") == "1"
 
 
+# Off until a person has listened: the model sees the audio on another frame grid,
+# so its output is not equal. Set CLEARMIC_ALIGN_INWORLD=1 to use it.
+ALIGN_INWORLD = os.environ.get("CLEARMIC_ALIGN_INWORLD", "0") == "1"
+
+
 class _DirectResampler:
     """Changes the rate between 48 kHz and 16 kHz with soxr on a moving window.
 
@@ -292,6 +297,12 @@ class LiveBroadcastProcessor:
         self.inw_stream = iso.stream(block_frames=self._block_frames(), cache_frames=576)
         # The cache compaction of the model runs after the audio is sent: see after_chunk().
         self.inw_stream.defer_state_eval = True
+        if ALIGN_INWORLD:
+            # A frame is complete when the input reaches half a window (1024 samples) after
+            # its center. Chunks of 960 samples end 416 samples before that point, so each
+            # chunk waits for one more frame. 64 samples of silence at the start move the
+            # frame grid, and the model then holds back 8.7 ms less audio.
+            self.inw_stream.push(np.zeros((iso.n_fft // 2) % iso.hop, dtype=np.float32))
         self.use_voxlock = cfg["use_voxlock"]
         self.vl_stream = (
             self.voxlock.stream(self.enroll_16k, passes=cfg["passes"]) if self.use_voxlock else None

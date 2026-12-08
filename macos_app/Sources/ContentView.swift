@@ -71,7 +71,7 @@ struct ContentView: View {
 
     @State private var selectedInputID: AudioDeviceID = 0
     @State private var selectedOutputID: AudioDeviceID = 0
-    @State private var preset: String = "studio_call"
+    @AppStorage("preset") private var preset: String = "studio_call"
     @State private var studioEQ: Bool = true
     @State private var speechGate: Bool = true
     @State private var bypass: Bool = false

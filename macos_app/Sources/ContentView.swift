@@ -43,13 +43,6 @@ let kPresets: [PresetOption] = [
         detail: "One VoxLock pass, no look-ahead."
     ),
     PresetOption(
-        id: "natural_light",
-        title: "Natural, light load",
-        latency: "94 ms",
-        summary: "Light touch that needs less processor time.",
-        detail: "One VoxLock pass, no look-ahead, 40 ms blocks."
-    ),
-    PresetOption(
         id: "denoise_only",
         title: "Noise removal",
         latency: "62 ms",
@@ -93,6 +86,7 @@ struct ContentView: View {
     @State private var outputGain: Double = 1.0
 
     @AppStorage(kMenuBarModeKey) private var menuBarMode: Bool = false
+    @AppStorage("largeBlocks") private var largeBlocks: Bool = false
 
     @State private var isRunning: Bool = false
     @State private var engineReady: Bool = false
@@ -127,6 +121,7 @@ struct ContentView: View {
                 onRecord: startEnroll,
                 onChooseFile: chooseVoiceFile
             )
+            performanceSection
             appSection
         }
         .padding(.horizontal, Space.s5)
@@ -156,6 +151,11 @@ struct ContentView: View {
             )
         }
         .onAppear {
+            // "Natural, light load" is now "Natural, low delay" with 40 ms blocks.
+            if preset == "natural_light" {
+                preset = "natural_low"
+                largeBlocks = true
+            }
             installer.refreshMicStatus()
             selectDefaultDevices()
             daemon.start()
@@ -411,6 +411,26 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Performance
+
+    private var performanceSection: some View {
+        VStack(alignment: .leading, spacing: Space.s3) {
+            SectionLabel("Performance")
+            Toggle(isOn: $largeBlocks) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Use 40 ms blocks").font(Typo.strong)
+                    Text("Needs less processor time. Adds 20 ms of delay.")
+                        .font(Typo.caption)
+                        .foregroundStyle(Palette.muted)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .onChange(of: largeBlocks) { pushConfig() }
+            .help("The engine processes 40 ms of audio in one run, and not 20 ms. Use this when the audio breaks up.")
+        }
+    }
+
     // MARK: - App
 
     private var appSection: some View {
@@ -561,7 +581,8 @@ struct ContentView: View {
             speechGate: speechGate,
             gateGamma: gateGamma,
             outputGain: outputGain,
-            bypass: bypass
+            bypass: bypass,
+            largeBlocks: largeBlocks
         )
     }
 

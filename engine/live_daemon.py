@@ -80,14 +80,6 @@ PRESETS = {
         "use_voxlock": True,
         "algo_ms": 65.3,
     },
-    "natural_light": {
-        "label": "Natural Light Load 1-Pass (~94 ms)",
-        "lookahead": 0,
-        "block_frames": 4,
-        "passes": 1,
-        "use_voxlock": True,
-        "algo_ms": 85.3,
-    },
     "denoise_only": {
         "label": "Denoise Only (~62 ms)",
         "lookahead": 2,
@@ -122,6 +114,7 @@ class LiveBroadcastProcessor:
         self.lock = threading.Lock()
         self.preset_id = "studio_call"
         self.studio_eq = True
+        self.large_blocks = False
         self.speech_gate_enabled = True
         self.bypass = False
         self.gate_gamma = 1.6
@@ -238,12 +231,17 @@ class LiveBroadcastProcessor:
                 ll._DSP.gated_highs_destroy(obj)
         self._dsp_objs = []
 
+    def _block_frames(self) -> int:
+        """Frames (10 ms each) that the models process in one run. Large blocks cost less
+        processor time for each second of audio, and add 20 ms of delay."""
+        return 4 if self.large_blocks else PRESETS[self.preset_id]["block_frames"]
+
     def _reset_streams(self) -> None:
         self._close_dsp()
         self.in_hold = np.zeros(0, dtype=np.float32)
         cfg = PRESETS[self.preset_id]
         iso = self.inw_la2 if cfg["lookahead"] == 2 else self.inw_la0
-        self.inw_stream = iso.stream(block_frames=cfg["block_frames"], cache_frames=576)
+        self.inw_stream = iso.stream(block_frames=self._block_frames(), cache_frames=576)
         self.use_voxlock = cfg["use_voxlock"]
         self.vl_stream = (
             self.voxlock.stream(self.enroll_16k, passes=cfg["passes"]) if self.use_voxlock else None
@@ -285,9 +283,13 @@ class LiveBroadcastProcessor:
         gate_gamma: float | None = None,
         output_gain: float | None = None,
         bypass: bool | None = None,
+        large_blocks: bool | None = None,
     ) -> None:
         with self.lock:
             need_reset = False
+            if large_blocks is not None and bool(large_blocks) != self.large_blocks:
+                self.large_blocks = bool(large_blocks)
+                need_reset = True
             if preset is not None and preset in PRESETS and preset != self.preset_id:
                 self.preset_id = preset
                 need_reset = True
@@ -338,7 +340,7 @@ class LiveBroadcastProcessor:
             # Stage 1A: Inworld Realtime MLX 48 kHz
             # The app sends 20 ms chunks. For a larger block, hold the input until one
             # full block is ready, so that the models run one time for each block.
-            need = PRESETS[self.preset_id]["block_frames"] * 480
+            need = self._block_frames() * 480
             if need > len(x_scaled):
                 self.in_hold = np.concatenate([self.in_hold, x_scaled])
                 if len(self.in_hold) >= need:
@@ -421,7 +423,7 @@ class LiveBroadcastProcessor:
                     y_out = np.zeros(n_req, dtype=np.float32)
 
             compute_ms = (time.perf_counter() - t0) * 1000.0
-            algo_ms = PRESETS[self.preset_id]["algo_ms"]
+            algo_ms = PRESETS[self.preset_id]["algo_ms"] + (20.0 if self.large_blocks else 0.0)
             return y_out, {
                 "in_rms": in_rms,
                 "out_rms": float(np.sqrt(np.mean(y_out * y_out) + 1e-12)),
@@ -491,6 +493,7 @@ def main() -> None:
                     gate_gamma=msg.get("gate_gamma"),
                     output_gain=msg.get("output_gain"),
                     bypass=msg.get("bypass"),
+                    large_blocks=msg.get("large_blocks"),
                 )
                 emit({
                     "event": "configured",

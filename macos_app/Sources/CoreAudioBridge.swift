@@ -121,15 +121,11 @@ final class CoreAudioBridge: ObservableObject {
         let changed = !engine.isRunning || (startFormat != nil && fmtNow != startFormat)
         diagLine("config change on \(name) engine, running=\(engine.isRunning), restart=\(changed)")
         // macOS also sends this notification right after a normal start. Ignore that one.
-        guard changed, isRunning, !restartPending, let last = lastStart else { return }
-        restartPending = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self = self else { return }
-            self.restartPending = false
-            guard self.isRunning else { return }
-            self.stop()
-            self.startEngines(inputDeviceID: last.input, outputDeviceID: last.output, socketPath: last.socket)
-        }
+        guard changed, isRunning else { return }
+        // Do not start again automatically. After a configuration change, a device number
+        // can point to a different device, and the voice must never go to the speakers.
+        stop()
+        errorMessage = "The audio setup changed, so the live mic stopped. Start the live mic again."
     }
     private let chunkSamples = 960 // 20 ms @ 48 kHz
 

@@ -71,7 +71,11 @@ static os_unfair_lock           gRingLock = OS_UNFAIR_LOCK_INIT;
 static float                    gRingBuf[kRingFrames * kNumChannels];
 static SInt64                   gLastWriteEnd = 0;  // Sample time after the last written frame
 
-// Private feed state. The feed writes to the loopback ring, so each reader gets the same audio.
+// Private feed state. The feed has its own mono ring with the device sample time as its index,
+// so each reader gets the same audio. It is not in the loopback ring, because an app that
+// opens the output side (Zoom does) writes silence there and would erase the feed.
+static float                    gFeedBuf[kRingFrames];
+static SInt64                   gFeedWriteEnd = 0;  // Sample time after the last fed sample
 static SInt64                   gLastReadEnd = 0;   // Sample time after the newest frame that a reader took
 static _Atomic uint32_t         gFeedAccepting = 0; // 1 while a client runs IO on the device
 
@@ -189,6 +193,8 @@ static OSStatus CM_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPl
     gLastWriteEnd = 0;
     gOutputActive = 0;
     gLastReadEnd = 0;
+    memset(gFeedBuf, 0, sizeof(gFeedBuf));
+    gFeedWriteEnd = 0;
     atomic_store(&gFeedAccepting, 0);
     return noErr;
 }
@@ -225,38 +231,32 @@ static OSStatus CM_AbortDeviceConfigurationChange(AudioServerPlugInDriverRef inD
 
 // MARK: - Private Feed
 
-// Writes mono samples to the loopback ring, after the audio that is already there.
+// Writes mono samples to the feed ring, after the audio that is already there.
 // Call it from a non-IO thread. Returns the samples it kept.
 // The ring uses the device sample time as its index, so the readers do not consume the data.
 static UInt32 FeedWrite(const float* src, UInt32 count) {
     if (!atomic_load_explicit(&gFeedAccepting, memory_order_acquire)) return 0;
     os_unfair_lock_lock(&gRingLock);
     // If the readers passed the end of the audio, start again at the read position.
-    // Clear the frames between the two positions. Old audio must not play again.
-    if (gLastWriteEnd < gLastReadEnd) {
-        SInt64 gap = gLastReadEnd - gLastWriteEnd;
+    // The reader ignores the frames before the new audio, so old audio does not play again.
+    if (gFeedWriteEnd < gLastReadEnd) {
+        SInt64 gap = gLastReadEnd - gFeedWriteEnd;
         if (gap >= kRingFrames) {
-            memset(gRingBuf, 0, sizeof(gRingBuf));
+            memset(gFeedBuf, 0, sizeof(gFeedBuf));
         } else {
-            for (SInt64 t = gLastWriteEnd; t < gLastReadEnd; ++t) {
-                UInt32 idx = (UInt32)((UInt64)t & kRingMask) * kNumChannels;
-                gRingBuf[idx] = 0.0f;
-                gRingBuf[idx + 1] = 0.0f;
-            }
+            for (SInt64 t = gFeedWriteEnd; t < gLastReadEnd; ++t) gFeedBuf[(UInt64)t & kRingMask] = 0.0f;
         }
-        gLastWriteEnd = gLastReadEnd;
+        gFeedWriteEnd = gLastReadEnd;
     }
     // If too much audio waits, drop the new samples.
-    SInt64 ahead = gLastWriteEnd - gLastReadEnd;
+    SInt64 ahead = gFeedWriteEnd - gLastReadEnd;
     UInt32 n = (ahead + (SInt64)count <= kFeedMaxAhead) ? count : 0;
     for (UInt32 i = 0; i < n; ++i) {
         float v = src[i];
         if (!isfinite(v)) v = 0.0f;
-        UInt32 idx = (UInt32)((UInt64)(gLastWriteEnd + i) & kRingMask) * kNumChannels;
-        gRingBuf[idx]     = v;
-        gRingBuf[idx + 1] = v;
+        gFeedBuf[(UInt64)(gFeedWriteEnd + i) & kRingMask] = v;
     }
-    gLastWriteEnd += n;
+    gFeedWriteEnd += n;
     os_unfair_lock_unlock(&gRingLock);
     return n;
 }
@@ -264,7 +264,7 @@ static UInt32 FeedWrite(const float* src, UInt32 count) {
 // Returns the number of samples that wait for the reader that is furthest ahead.
 static UInt32 FeedLevel(void) {
     os_unfair_lock_lock(&gRingLock);
-    SInt64 lvl = gLastWriteEnd - gLastReadEnd;
+    SInt64 lvl = gFeedWriteEnd - gLastReadEnd;
     os_unfair_lock_unlock(&gRingLock);
     if (lvl < 0) lvl = 0;
     return (UInt32)lvl;
@@ -706,6 +706,8 @@ static OSStatus CM_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
         gLastWriteEnd = 0;
         gOutputActive = 0;
         gLastReadEnd = 0;
+        memset(gFeedBuf, 0, sizeof(gFeedBuf));
+        gFeedWriteEnd = 0;
         os_unfair_lock_unlock(&gRingLock);
         atomic_store_explicit(&gFeedAccepting, 1, memory_order_release);
     }
@@ -724,6 +726,8 @@ static OSStatus CM_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inD
         memset(gRingBuf, 0, sizeof(gRingBuf));
         gLastWriteEnd = 0;
         gLastReadEnd = 0;
+        memset(gFeedBuf, 0, sizeof(gFeedBuf));
+        gFeedWriteEnd = 0;
         gOutputActive = 0;
         os_unfair_lock_unlock(&gRingLock);
     }
@@ -806,6 +810,7 @@ static OSStatus CM_DoIOOperation(
         SInt64 start = (SInt64)inIOCycleInfo->mInputTime.mSampleTime;
         os_unfair_lock_lock(&gRingLock);
         SInt64 oldest = gLastWriteEnd - kRingFrames;
+        SInt64 feedOldest = gFeedWriteEnd - kRingFrames;
         for (UInt32 f = 0; f < inIOBufferFrameSize; ++f) {
             SInt64 t = start + f;
             // Frames that the writer did not supply, or that the ring no longer holds, are silent.
@@ -816,6 +821,12 @@ static OSStatus CM_DoIOOperation(
             } else {
                 samples[f * kNumChannels]     = 0.0f;
                 samples[f * kNumChannels + 1] = 0.0f;
+            }
+            // Add the private feed. Each fed sample goes to both channels.
+            if (t >= 0 && t < gFeedWriteEnd && t >= feedOldest) {
+                float v = gFeedBuf[(UInt64)t & kRingMask];
+                samples[f * kNumChannels]     += v;
+                samples[f * kNumChannels + 1] += v;
             }
         }
         // The private feed uses this position to know how much audio waits.

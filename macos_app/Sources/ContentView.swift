@@ -45,7 +45,7 @@ let kPresets: [PresetOption] = [
     PresetOption(
         id: "natural_dfn",
         title: "Natural, light",
-        latency: "63 ms",
+        latency: "64 ms",
         summary: "Shortest delay. Smaller noise model.",
         detail: "DeepFilterNet3 on the processor, then one VoxLock pass."
     ),

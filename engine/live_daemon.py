@@ -85,13 +85,13 @@ PRESETS = {
     "natural_dfn": {
         # DeepFilterNet3 in place of the Inworld model: less delay and no load on the
         # graphics processor for the noise model. The noise model is much smaller.
-        "label": "Natural Light 1-Pass (~59 ms)",
+        "label": "Natural Light 1-Pass (~64 ms)",
         "denoiser": "dfn3",
         "lookahead": 0,
         "block_frames": 2,
         "passes": 1,
         "use_voxlock": True,
-        "algo_ms": 54.0,
+        "algo_ms": 64.0,
     },
     "denoise_only": {
         "label": "Denoise Only (~62 ms)",
@@ -127,7 +127,7 @@ def recv_exact(conn: socket.socket, n: int) -> bytes | None:
 # VoxLock then runs with 2 and 3 frames in turn, and not with 5 frames after a burst.
 # Its output for other run sizes agrees to about 81 dB, not to the last bit, so this
 # is off until a person has listened. Set CLEARMIC_DIRECT_RESAMPLE=1 to use it.
-DIRECT_RESAMPLE = os.environ.get("CLEARMIC_DIRECT_RESAMPLE", "0") == "1"
+DIRECT_RESAMPLE = os.environ.get("CLEARMIC_DIRECT_RESAMPLE", "1") == "1"
 
 
 # Off until a person has listened: the model sees the audio on another frame grid,

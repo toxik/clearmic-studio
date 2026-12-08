@@ -132,7 +132,11 @@ final class CoreAudioBridge: ObservableObject {
     // Limits for the audio that waits in the rings. Without them, each engine stall adds
     // delay that stays until the user stops the live mic.
     private let inMaxSamples = 960 * 4      // More than 80 ms waits for the engine: skip to the newest 20 ms.
-    private let outSoftSamples = 960 * 3    // More than 60 ms waits for the output: drop quiet chunks.
+    // The worker keeps the lowest output level of each second between these two values.
+    // That spare audio covers an engine block that comes late.
+    private let outLowMinSamples = 960      // Less than 20 ms spare: repeat a quiet chunk.
+    private let outLowMaxSamples = 960 * 2  // More than 40 ms spare: drop a quiet chunk.
+    private let lowWindowChunks = 50        // 1 second.
     private let outMaxSamples = 960 * 6     // More than 120 ms waits for the output: skip to 40 ms.
     private let outTargetSamples = 960 * 2
     private let quietRMS: Float = 0.002
@@ -604,15 +608,16 @@ final class CoreAudioBridge: ObservableObject {
         var dT0 = Date().timeIntervalSince1970
         var dInMin = Int.max, dInMax = 0, dOutMin = Int.max, dOutMax = 0, dChunks = 0
         var dRtMax = 0.0, dRtSum = 0.0
-        var dDropIn = 0, dDropOut = 0
+        var dDropIn = 0, dDropOut = 0, dPadOut = 0
+        var lowWater = Int.max, lowCount = 0
 
         while runActive(gen) {
             let nowT = Date().timeIntervalSince1970
             if nowT - dT0 >= 1.0 {
-                diagLine("in[\(dInMin == Int.max ? 0 : dInMin)..\(dInMax)] out[\(dOutMin == Int.max ? 0 : dOutMin)..\(dOutMax)] chunks=\(dChunks) rtAvgMs=\(String(format: "%.1f", dChunks > 0 ? dRtSum / Double(dChunks) : 0)) rtMaxMs=\(String(format: "%.1f", dRtMax)) zeroFill=\(diagZeroFill) underruns=\(diagUnderruns) tap=\(diagTapFrames) src=\(diagSrcFrames) cfg=\(diagCfgChanges) dropIn=\(dDropIn) dropOut=\(dDropOut)")
+                diagLine("in[\(dInMin == Int.max ? 0 : dInMin)..\(dInMax)] out[\(dOutMin == Int.max ? 0 : dOutMin)..\(dOutMax)] chunks=\(dChunks) rtAvgMs=\(String(format: "%.1f", dChunks > 0 ? dRtSum / Double(dChunks) : 0)) rtMaxMs=\(String(format: "%.1f", dRtMax)) zeroFill=\(diagZeroFill) underruns=\(diagUnderruns) tap=\(diagTapFrames) src=\(diagSrcFrames) cfg=\(diagCfgChanges) dropIn=\(dDropIn) dropOut=\(dDropOut) padOut=\(dPadOut)")
                 dT0 = nowT
                 dInMin = Int.max; dInMax = 0; dOutMin = Int.max; dOutMax = 0; dChunks = 0; dRtMax = 0; dRtSum = 0
-                diagZeroFill = 0; diagUnderruns = 0; dDropIn = 0; dDropOut = 0
+                diagZeroFill = 0; diagUnderruns = 0; dDropIn = 0; dDropOut = 0; dPadOut = 0
             }
             let inAvail = inRing.available()
             if inAvail < chunkSamples {
@@ -661,9 +666,20 @@ final class CoreAudioBridge: ObservableObject {
             if outBefore > outMaxSamples {
                 dDropOut += outRing.discard(outBefore - outTargetSamples)
             }
-            if outBefore > outSoftSamples && outBefore <= outMaxSamples && latestOutRMS < quietRMS {
-                dDropOut += chunkSamples
-            } else {
+            lowWater = min(lowWater, outBefore)
+            lowCount += 1
+            var copies = 1
+            if lowCount >= lowWindowChunks && latestOutRMS < quietRMS && outBefore <= outMaxSamples {
+                if lowWater > outLowMaxSamples {
+                    copies = 0
+                    dDropOut += chunkSamples
+                } else if lowWater < outLowMinSamples {
+                    copies = 2
+                    dPadOut += chunkSamples
+                }
+                lowWater = Int.max; lowCount = 0
+            }
+            for _ in 0..<copies {
                 outChunk.withUnsafeBufferPointer { ptr in
                     outRing.write(ptr.baseAddress!, count: chunkSamples)
                 }

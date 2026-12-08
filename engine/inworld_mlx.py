@@ -1034,6 +1034,8 @@ class MLXStream:
         self._ola_base = 0
         self._released = 0
         self._closed = False
+        self.defer_state_eval = False
+        self._states_pending = False
         self._dsp = _NATIVE_DSP.inworld_dsp_create(self.n_fft, self.hop, self.bound) if _NATIVE_DSP else None
 
     def __del__(self):
@@ -1067,10 +1069,24 @@ class MLXStream:
     def _run_block(self, spec_ri_np: np.ndarray) -> np.ndarray:
         spec_ri = mx.array(spec_ri_np)
         raw_mx, self.states = self.net.run_block(spec_ri, self.states, self.cache_frames)
-        to_eval = [raw_mx]
-        _collect_arrays(self.states, to_eval)
-        mx.eval(*to_eval)
+        if self.defer_state_eval:
+            # Compute only the output now. The caller computes the remaining state
+            # (the cache compaction) with finish_states(), after it sent the audio.
+            mx.eval(raw_mx)
+            self._states_pending = True
+        else:
+            to_eval = [raw_mx]
+            _collect_arrays(self.states, to_eval)
+            mx.eval(*to_eval)
         return np.ascontiguousarray(np.array(raw_mx, copy=False), dtype=np.float32)
+
+    def finish_states(self) -> None:
+        """Computes the state that the last block left open. The result does not change."""
+        if self._states_pending:
+            to_eval: list = []
+            _collect_arrays(self.states, to_eval)
+            mx.eval(*to_eval)
+            self._states_pending = False
 
     def _correction_and_synth(self, raw_batch: np.ndarray, spec_ri_batch: np.ndarray) -> None:
         count = raw_batch.shape[0]

@@ -119,6 +119,62 @@ def recv_exact(conn: socket.socket, n: int) -> bytes | None:
     return bytes(buf)
 
 
+# The soxr stream gives its output in bursts: 300 samples for each 20 ms chunk and then
+# 600 samples one time in 15 chunks (it must give 320). The queues after it then hold
+# about 24 ms of audio to cover the bursts, and VoxLock gets 5 frames in one run.
+# The direct resampler gives the same samples as the soxr stream (133 dB agreement),
+# but it gives them at once. It keeps back only 2 ms, which the filter needs.
+# VoxLock then runs with 2 and 3 frames in turn, and not with 5 frames after a burst.
+# Its output for other run sizes agrees to about 81 dB, not to the last bit, so this
+# is off until a person has listened. Set CLEARMIC_DIRECT_RESAMPLE=1 to use it.
+DIRECT_RESAMPLE = os.environ.get("CLEARMIC_DIRECT_RESAMPLE", "0") == "1"
+
+
+# Off until a person has listened: the model sees the audio on another frame grid,
+# so its output is not equal. Set CLEARMIC_ALIGN_INWORLD=1 to use it.
+ALIGN_INWORLD = os.environ.get("CLEARMIC_ALIGN_INWORLD", "0") == "1"
+
+
+# Bits for each value in the quantized cache of the Inworld model. 4 bits decrease the
+# time for each block by about 0.7 ms and change the output (about 60 dB agreement).
+INWORLD_KV_BITS = int(os.environ.get("CLEARMIC_KV_BITS", "8"))
+
+
+class _DirectResampler:
+    """Changes the rate between 48 kHz and 16 kHz with soxr on a moving window.
+
+    Each call resamples the newest part of the input in one shot and returns the
+    output samples that are new. The filter of soxr looks 1 to 2 ms ahead, so the
+    last 2 ms of input stay back until the next call.
+    """
+
+    def __init__(self, down: bool):
+        self.down = down
+        self.rate_in, self.rate_out = (48000, 16000) if down else (16000, 48000)
+        self.margin = 96 if down else 32     # 2 ms of input that waits for the next call.
+        self.history = 1920 if down else 640  # Input that stays in the window. A multiple of 3.
+        self.buf = np.zeros(0, dtype=np.float32)
+        self.base = 0      # Index of buf[0] in the full input.
+        self.emitted = 0   # Output samples that the caller has.
+
+    def resample_chunk(self, x: np.ndarray, last: bool = False) -> np.ndarray:
+        self.buf = np.concatenate([self.buf, np.asarray(x, dtype=np.float32)])
+        ready_in = max(0, self.base + len(self.buf) - self.margin)
+        upto = ready_in // 3 if self.down else ready_in * 3
+        if upto <= self.emitted:
+            return np.zeros(0, dtype=np.float32)
+        y = soxr.resample(self.buf, self.rate_in, self.rate_out, quality="LQ")
+        offset = self.base // 3 if self.down else self.base * 3
+        out = np.ascontiguousarray(y[self.emitted - offset : upto - offset], dtype=np.float32)
+        self.emitted = upto
+        drop = len(self.buf) - self.history
+        if drop > 0:
+            drop -= drop % 3
+            self.buf = self.buf[drop:]
+            self.base += drop
+        return out
+
+
 class LiveBroadcastProcessor:
     """Stateful real-time 48 kHz mono chunk-in / chunk-out processor."""
 
@@ -137,10 +193,10 @@ class LiveBroadcastProcessor:
 
         emit({"event": "loading", "message": "Loading Inworld 48 kHz MLX (la=2 & la=0)..."})
         self.inw_la2 = inworld_mlx.MLXVoiceIsolator(
-            precision="hybrid", lookahead_frames=2, block_frames=2, cache_frames=576, kv_bits=8
+            precision="hybrid", lookahead_frames=2, block_frames=2, cache_frames=576, kv_bits=INWORLD_KV_BITS
         )
         self.inw_la0 = inworld_mlx.MLXVoiceIsolator(
-            precision="hybrid", lookahead_frames=0, block_frames=2, cache_frames=576, kv_bits=8
+            precision="hybrid", lookahead_frames=0, block_frames=2, cache_frames=576, kv_bits=INWORLD_KV_BITS
         )
 
         emit({"event": "loading", "message": "Loading DeepFilterNet3..."})
@@ -264,12 +320,24 @@ class LiveBroadcastProcessor:
         else:
             iso = self.inw_la2 if cfg["lookahead"] == 2 else self.inw_la0
             self.inw_stream = iso.stream(block_frames=self._block_frames(), cache_frames=576)
+            # The cache compaction of the model runs after the audio is sent: see after_chunk().
+            self.inw_stream.defer_state_eval = True
+            if ALIGN_INWORLD:
+                # A frame is complete when the input reaches half a window (1024 samples) after
+                # its center. Chunks of 960 samples end 416 samples before that point, so each
+                # chunk waits for one more frame. 64 samples of silence at the start move the
+                # frame grid, and the model then holds back 8.7 ms less audio.
+                self.inw_stream.push(np.zeros((iso.n_fft // 2) % iso.hop, dtype=np.float32))
         self.use_voxlock = cfg["use_voxlock"]
         self.vl_stream = (
             self.voxlock.stream(self.enroll_16k, passes=cfg["passes"]) if self.use_voxlock else None
         )
-        self.down_rs = soxr.ResampleStream(self.sr, 16000, 1, dtype="float32", quality="LQ")
-        self.up_rs = soxr.ResampleStream(16000, self.sr, 1, dtype="float32", quality="LQ")
+        if DIRECT_RESAMPLE:
+            self.down_rs = _DirectResampler(down=True)
+            self.up_rs = _DirectResampler(down=False)
+        else:
+            self.down_rs = soxr.ResampleStream(self.sr, 16000, 1, dtype="float32", quality="LQ")
+            self.up_rs = soxr.ResampleStream(16000, self.sr, 1, dtype="float32", quality="LQ")
 
         sr = float(self.sr)
         self.bq_lp_t = ll._Biquad(signal.butter(4, 7200.0, btype="lowpass", fs=sr, output="sos"))
@@ -459,6 +527,18 @@ class LiveBroadcastProcessor:
             }
 
 
+    def after_chunk(self) -> None:
+        """Does the work that process_chunk left open. Call it after the audio is sent.
+
+        One time in 64 frames the Inworld model moves its newest cache frames to the
+        quantized cache. That takes about 3 to 5 ms and is not necessary for the output
+        of the same block. Here it uses the idle time before the next chunk.
+        """
+        with self.lock:
+            if self.inw_stream is not None:
+                self.inw_stream.finish_states()
+
+
 def main() -> None:
     import queue
 
@@ -596,6 +676,7 @@ def main() -> None:
                     x_in = np.frombuffer(payload, dtype=np.float32).copy()
                     y_out, st = proc.process_chunk(x_in)
                     conn.sendall(struct.pack("<I", len(y_out)) + y_out.tobytes())
+                    proc.after_chunk()
                     now = time.perf_counter()
                     if now - last_stat_t >= 0.05:
                         last_stat_t = now

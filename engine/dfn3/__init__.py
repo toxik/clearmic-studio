@@ -66,6 +66,9 @@ class DFN3Stream:
         with mx.stream(self.device):
             return self._streamer.process_chunk(samples)
 
+    def finish_states(self) -> None:
+        """The Inworld stream has work to do after each chunk. This stream has none."""
+
     def flush(self) -> np.ndarray:
         with mx.stream(self.device):
             return self._streamer.flush()

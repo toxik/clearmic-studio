@@ -8,9 +8,8 @@ final class DaemonClient: ObservableObject {
     @Published var isEnrolling: Bool = false
     @Published var enrollLabel: String = "No voice print yet"
     @Published var mlxMemMB: Double = 0.0
-    @Published var computeMs: Double = 0.0
-    @Published var algoMs: Double = 85.3
-    @Published var e2eMs: Double = 95.0
+    /// The engine sends stats 20 times a second. The stats view observes this object alone.
+    let stats = EngineStats()
     @Published var lastError: String? = nil
 
     private var process: Process?
@@ -223,9 +222,10 @@ final class DaemonClient: ObservableObject {
             case "socket_ready":
                 self.socketPath = obj["socket"] as? String
             case "stats":
-                self.computeMs = (obj["compute_ms"] as? Double) ?? self.computeMs
-                self.algoMs = (obj["algo_ms"] as? Double) ?? self.algoMs
-                self.e2eMs = (obj["e2e_ms"] as? Double) ?? self.e2eMs
+                self.stats.receive(
+                    computeMs: obj["compute_ms"] as? Double,
+                    e2eMs: obj["e2e_ms"] as? Double
+                )
             case "enrolled":
                 self.isEnrolling = false
                 self.hasEnrollment = true

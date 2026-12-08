@@ -55,10 +55,9 @@ struct ContentView: View {
     @ObservedObject var devices: AudioDeviceManager
     @ObservedObject var installer: DriverInstaller
     @ObservedObject var dropController: AudioDropController
-    // Neither of these is observed here. While live the bridge publishes meters 30 times a
-    // second and the daemon publishes stats 20 times a second; the views that draw those
-    // values observe them, and this view mirrors only the few that change with a click or
-    // an engine event, so the pickers, sliders and tiles are not rebuilt on every meter tick.
+    // Neither of these is observed here. The meters and the stats are in their own models
+    // (bridge.meters and daemon.stats). Only the small views that draw them observe them.
+    // This view mirrors only the few values that change with a click or an engine event.
     let daemon: DaemonClient
     let bridge: CoreAudioBridge
 
@@ -110,8 +109,9 @@ struct ContentView: View {
                 ErrorNotice(message: errorText)
             }
             SignalPanel(
-                bridge: bridge,
+                meters: bridge.meters,
                 daemon: daemon,
+                isRunning: isRunning,
                 bypassed: isRunning && bypass,
                 idleDelay: selectedPreset.latency
             )

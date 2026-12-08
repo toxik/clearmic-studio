@@ -75,10 +75,8 @@ final class FloatRingBuffer {
 /// Also supports 5s Voice Print enrollment recording and 5s Sound Check self-monitoring playback.
 final class CoreAudioBridge: ObservableObject {
     @Published var isRunning: Bool = false
-    @Published var inLevel: Float = 0.0
-    @Published var outLevel: Float = 0.0
-    @Published var inWave: [Float] = Array(repeating: 0.02, count: 48)
-    @Published var outWave: [Float] = Array(repeating: 0.02, count: 48)
+    /// The fast meter values live in their own object. Only the meter view observes it.
+    let meters = MeterModel()
     @Published var isRecordingEnroll: Bool = false
     @Published var enrollProgress: Double = 0.0
     @Published var isSoundCheckRecording: Bool = false
@@ -213,6 +211,7 @@ final class CoreAudioBridge: ObservableObject {
     private var scPlayer: AVAudioPlayer?
 
     private var meterTimer: Timer?
+    private var windowVisible = true
     private var latestInRMS: Float = 0
     private var latestOutRMS: Float = 0
 
@@ -467,8 +466,7 @@ final class CoreAudioBridge: ObservableObject {
         inRing.reset()
         outRing.reset()
         isRunning = false
-        inLevel = 0
-        outLevel = 0
+        meters.reset()
     }
 
     /// Records 5 seconds of the user's raw mic voice to a WAV file and invokes callback with the path.
@@ -610,21 +608,31 @@ final class CoreAudioBridge: ObservableObject {
         }
     }
 
+    /// The app calls this when the window shows or hides. A hidden window needs no meter updates.
+    func setWindowVisible(_ visible: Bool) {
+        guard windowVisible != visible else { return }
+        windowVisible = visible
+        if !visible {
+            meterTimer?.invalidate()
+            meterTimer = nil
+        } else if isRunning {
+            startMeterTimer()
+        }
+    }
+
+    // The meter runs at 20 Hz. The smoothing weights match the old 30 Hz time constant.
     private func startMeterTimer() {
         meterTimer?.invalidate()
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        meterTimer = nil
+        guard windowVisible else { return }
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             // Map RMS to smooth perceptual 0..1 visual meter (-54 dB .. -3 dB)
             let inDB = 20.0 * log10f(max(self.latestInRMS, 1e-5))
             let outDB = 20.0 * log10f(max(self.latestOutRMS, 1e-5))
             let inNorm = max(0.0, min(1.0, (inDB + 54.0) / 51.0))
             let outNorm = max(0.0, min(1.0, (outDB + 54.0) / 51.0))
-            self.inLevel = self.inLevel * 0.45 + inNorm * 0.55
-            self.outLevel = self.outLevel * 0.45 + outNorm * 0.55
-            self.inWave.removeFirst()
-            self.inWave.append(max(0.03, self.inLevel))
-            self.outWave.removeFirst()
-            self.outWave.append(max(0.03, self.outLevel))
+            self.meters.push(inNorm: inNorm, outNorm: outNorm)
         }
     }
 

@@ -47,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.isReleasedWhenClosed = false
         window.center()
         observeEngineState()
+        observeWindowVisibility()
         applyMenuBarMode()
         NotificationCenter.default.addObserver(
             self, selector: #selector(defaultsChanged), name: UserDefaults.didChangeNotification, object: nil
@@ -99,6 +100,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quit)
         statusItem.menu = menu
         refreshStatus(running: bridge.isRunning, engineReady: daemon.isReady && daemon.socketPath != nil)
+    }
+
+    /// A hidden window needs no meter or stats updates. Hidden means closed, minimized, or covered.
+    private func observeWindowVisibility() {
+        let names: [Notification.Name] = [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.willCloseNotification,
+            NSWindow.didBecomeKeyNotification,
+        ]
+        for name in names {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowVisibilityChanged), name: name, object: window
+            )
+        }
+        windowVisibilityChanged(nil)
+    }
+
+    @objc private func windowVisibilityChanged(_ note: Notification? = nil) {
+        // The window still reports visible while willClose runs.
+        let closing = note?.name == NSWindow.willCloseNotification
+        let visible = !closing
+            && window.isVisible
+            && !window.isMiniaturized
+            && window.occlusionState.contains(.visible)
+        bridge.setWindowVisible(visible)
+        daemon.stats.setWindowVisible(visible)
     }
 
     private func observeEngineState() {

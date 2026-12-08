@@ -160,6 +160,8 @@ final class CoreAudioBridge: ObservableObject {
     private var sockFD: Int32 = -1
     private var restartPending: Bool = false
     private var lastStart: (input: AudioDeviceID, output: AudioDeviceID, socket: String)?
+    private var lastInputUID: String?
+    private var restartTimes: [Date] = []
 
     private func runActive(_ gen: Int) -> Bool {
         runLock.withLock { runGen == gen }
@@ -183,10 +185,47 @@ final class CoreAudioBridge: ObservableObject {
         diagLine("config change on \(name) engine, running=\(engine.isRunning), restart=\(changed)")
         // macOS also sends this notification right after a normal start. Ignore that one.
         guard changed, isRunning else { return }
-        // Do not start again automatically. After a configuration change, a device number
-        // can point to a different device, and the voice must never go to the speakers.
+        interrupted("config change", message: "The audio setup changed, so the live mic stopped. Start the live mic again.")
+    }
+
+    private func deviceUID(_ dev: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var ref: Unmanaged<CFString>? = nil
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &ref) == noErr else { return nil }
+        return ref?.takeRetainedValue() as String?
+    }
+
+    /// macOS stopped the microphone input, for example because the default output changed.
+    /// With the private driver feed, the app plays no audio, so it is safe to start again.
+    /// With the playback path, the app stops: after a change a device number can point to a
+    /// different device, and the voice must never go to the speakers.
+    private func interrupted(_ reason: String, message: String) {
+        let now = Date()
+        restartTimes = restartTimes.filter { now.timeIntervalSince($0) < 30 }
+        guard feedDevice != 0, let last = lastStart, let uid = lastInputUID, restartTimes.count < 3 else {
+            stop()
+            errorMessage = message
+            return
+        }
+        restartTimes.append(now)
+        diagLine("restart after \(reason)")
         stop()
-        errorMessage = "The audio setup changed, so the live mic stopped. Start the live mic again."
+        restartPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            // A stop or a start from the user in this time cancels the restart.
+            guard let self = self, self.restartPending else { return }
+            self.restartPending = false
+            // Start again only with the same microphone and with the driver feed.
+            guard self.deviceUID(last.input) == uid, self.supportsFeed(last.output) else {
+                self.diagLine("restart canceled: the devices changed")
+                self.errorMessage = message
+                return
+            }
+            self.start(inputDeviceID: last.input, outputDeviceID: last.output, socketPath: last.socket, requireFeed: true)
+        }
     }
     private let chunkSamples = 960 // 20 ms @ 48 kHz
 
@@ -241,7 +280,7 @@ final class CoreAudioBridge: ObservableObject {
         }
     }
 
-    func start(inputDeviceID: AudioDeviceID, outputDeviceID: AudioDeviceID, socketPath: String) {
+    func start(inputDeviceID: AudioDeviceID, outputDeviceID: AudioDeviceID, socketPath: String, requireFeed: Bool = false) {
         stop()
         errorMessage = nil
 
@@ -251,17 +290,22 @@ final class CoreAudioBridge: ObservableObject {
                 self.errorMessage = "Microphone permission denied. Enable ClearMic Studio in System Settings → Privacy & Security → Microphone."
                 return
             }
-            self.startEngines(inputDeviceID: inputDeviceID, outputDeviceID: outputDeviceID, socketPath: socketPath)
+            self.startEngines(inputDeviceID: inputDeviceID, outputDeviceID: outputDeviceID, socketPath: socketPath, requireFeed: requireFeed)
         }
     }
 
-    private func startEngines(inputDeviceID: AudioDeviceID, outputDeviceID: AudioDeviceID, socketPath: String) {
+    private func startEngines(inputDeviceID: AudioDeviceID, outputDeviceID: AudioDeviceID, socketPath: String, requireFeed: Bool) {
         inRing.reset()
         outRing.reset()
 
         let inEng = AVAudioEngine()
         // Use the private feed if the driver supports it. If not, play the voice to the device.
         let useFeed = supportsFeed(outputDeviceID)
+        // An automatic restart must never use the playback path.
+        if requireFeed && !useFeed {
+            errorMessage = "The ClearMic driver is not available, so the live mic stopped. Start the live mic again."
+            return
+        }
         feedDevice = useFeed ? outputDeviceID : 0
         let outEng: AVAudioEngine? = useFeed ? nil : AVAudioEngine()
 
@@ -400,6 +444,7 @@ final class CoreAudioBridge: ObservableObject {
 
         // Start Socket I/O thread before starting audio engines
         lastStart = (inputDeviceID, outputDeviceID, socketPath)
+        lastInputUID = deviceUID(inputDeviceID)
         let gen = runLock.withLock { () -> Int in
             runGen += 1
             return runGen
@@ -452,6 +497,7 @@ final class CoreAudioBridge: ObservableObject {
     }
 
     func stop() {
+        restartPending = false
         endRun()
         for tok in diagObservers { NotificationCenter.default.removeObserver(tok) }
         diagObservers = []
@@ -719,15 +765,14 @@ final class CoreAudioBridge: ObservableObject {
             let inAvail = inRing.available()
             if inAvail < chunkSamples {
                 // macOS can stop the microphone input without a notification, for example when
-                // the headphones go away. After 1.5 seconds without input: stop, and tell the user.
+                // the headphones go away. After 1 second without input: start again, or stop.
                 // This check starts after the first audio, because some microphones start slowly.
                 idlePolls += 1
-                if gotInput && idlePolls >= 750 {
-                    diagLine("no input for 1.5 s, stopping")
+                if gotInput && idlePolls >= 500 {
+                    diagLine("no input for 1 s")
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self, self.runActive(gen) else { return }
-                        self.stop()
-                        self.errorMessage = "The microphone stopped sending audio, so the live mic stopped. Start the live mic again."
+                        self.interrupted("no input", message: "The microphone stopped sending audio, so the live mic stopped. Start the live mic again.")
                     }
                     break
                 }

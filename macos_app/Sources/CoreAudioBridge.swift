@@ -91,6 +91,69 @@ final class CoreAudioBridge: ObservableObject {
     private let inRing = FloatRingBuffer(capacity: 48000)
     private let outRing = FloatRingBuffer(capacity: 48000)
 
+    // Private feed. If the output device is the ClearMic driver and it has the feed property,
+    // the worker sends the voice to the driver with AudioObjectSetPropertyData.
+    // The app then does not play audio, so per-app audio capture tools cannot see it.
+    // feedDevice is 0 in playback mode. Set it before the worker starts.
+    private var feedDevice: AudioDeviceID = 0
+    private let clearMicDeviceUID = "com.clearmic.virtualmic.device"
+    private static let feedSelData = CoreAudioBridge.fourCC("cmfd")
+    private static let feedSelLevel = CoreAudioBridge.fourCC("cmfl")
+    private static let feedSelVersion = CoreAudioBridge.fourCC("cmfv")
+    private static let feedProtocolVersion: Int32 = 1
+    private static func fourCC(_ s: String) -> UInt32 {
+        s.utf8.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+    }
+    private static func feedAddress(_ selector: UInt32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector,
+                                   mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private func readCFNumber(_ dev: AudioDeviceID, _ selector: UInt32) -> Int? {
+        var addr = CoreAudioBridge.feedAddress(selector)
+        var ref: Unmanaged<CFNumber>? = nil
+        var size = UInt32(MemoryLayout<Unmanaged<CFNumber>?>.size)
+        let st = AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &ref)
+        guard st == noErr, let num = ref?.takeRetainedValue() else { return nil }
+        var v: Int32 = 0
+        guard CFNumberGetValue(num, .sInt32Type, &v) else { return nil }
+        return Int(v)
+    }
+
+    /// True if the device is the ClearMic driver and it has the private feed (protocol 1 or newer).
+    private func supportsFeed(_ dev: AudioDeviceID) -> Bool {
+        var uidAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var uidRef: Unmanaged<CFString>? = nil
+        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(dev, &uidAddr, 0, nil, &uidSize, &uidRef) == noErr,
+              let uid = uidRef?.takeRetainedValue() as String?, uid == clearMicDeviceUID else { return false }
+        var dataAddr = CoreAudioBridge.feedAddress(CoreAudioBridge.feedSelData)
+        var levelAddr = CoreAudioBridge.feedAddress(CoreAudioBridge.feedSelLevel)
+        guard AudioObjectHasProperty(dev, &dataAddr), AudioObjectHasProperty(dev, &levelAddr) else { return false }
+        return (readCFNumber(dev, CoreAudioBridge.feedSelVersion) ?? 0) >= Int(CoreAudioBridge.feedProtocolVersion)
+    }
+
+    /// Number of samples that wait in the driver feed ring, or nil if the driver does not answer.
+    private func feedLevel(_ dev: AudioDeviceID) -> Int? {
+        readCFNumber(dev, CoreAudioBridge.feedSelLevel)
+    }
+
+    /// Sends one chunk of mono 48 kHz float32 samples to the driver. Returns false on error.
+    private func feedSend(_ dev: AudioDeviceID, _ chunk: [Float]) -> Bool {
+        var addr = CoreAudioBridge.feedAddress(CoreAudioBridge.feedSelData)
+        let data = chunk.withUnsafeBytes { raw -> CFData in
+            CFDataCreate(nil, raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
+        }
+        var ref: CFPropertyList = data
+        let st = withUnsafePointer(to: &ref) { ptr in
+            AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<CFPropertyList>.size), ptr)
+        }
+        return st == noErr
+    }
+
     private var sockThread: Thread?
     // Each start gets a new run number. A socket worker stops when its number is not current,
     // so an old worker cannot continue after a fast stop and start.
@@ -193,7 +256,10 @@ final class CoreAudioBridge: ObservableObject {
         outRing.reset()
 
         let inEng = AVAudioEngine()
-        let outEng = AVAudioEngine()
+        // Use the private feed if the driver supports it. If not, play the voice to the device.
+        let useFeed = supportsFeed(outputDeviceID)
+        feedDevice = useFeed ? outputDeviceID : 0
+        let outEng: AVAudioEngine? = useFeed ? nil : AVAudioEngine()
 
         // Bind input engine to selected physical microphone
         if let inAU = inEng.inputNode.audioUnit {
@@ -213,7 +279,7 @@ final class CoreAudioBridge: ObservableObject {
         }
 
         // Bind output engine to selected output (e.g. BlackHole 2ch)
-        if let outAU = outEng.outputNode.audioUnit {
+        if let outAU = outEng?.outputNode.audioUnit {
             var dev = outputDeviceID
             let st = AudioUnitSetProperty(
                 outAU,
@@ -300,30 +366,33 @@ final class CoreAudioBridge: ObservableObject {
         inEng.connect(inEng.inputNode, to: sinkNode, format: hwInFmt)
 
         // 2. Setup Output Source Node (48 kHz mono -> output device mixer handles stereo duplication + rate!)
+        // In feed mode there is no output engine and no source node.
         let srcFmt = targetFmt
         var scratch = [Float](repeating: 0, count: 4096)
-        let srcNode = AVAudioSourceNode(format: srcFmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
-            guard let self = self else { return noErr }
-            let n = Int(frameCount)
-            if n > scratch.count { scratch = [Float](repeating: 0, count: n) }
-            let got = self.outRing.read(into: &scratch, count: n)
-            self.diagSrcFrames = n
-            if got < n {
-                self.diagZeroFill += n - got
-                self.diagUnderruns += 1
-                for i in got..<n { scratch[i] = 0 }
-            }
-            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            for buf in abl {
-                if let dst = buf.mData?.assumingMemoryBound(to: Float.self) {
-                    memcpy(dst, scratch, n * MemoryLayout<Float>.size)
+        if let outEng = outEng {
+            let srcNode = AVAudioSourceNode(format: srcFmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+                guard let self = self else { return noErr }
+                let n = Int(frameCount)
+                if n > scratch.count { scratch = [Float](repeating: 0, count: n) }
+                let got = self.outRing.read(into: &scratch, count: n)
+                self.diagSrcFrames = n
+                if got < n {
+                    self.diagZeroFill += n - got
+                    self.diagUnderruns += 1
+                    for i in got..<n { scratch[i] = 0 }
                 }
+                let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+                for buf in abl {
+                    if let dst = buf.mData?.assumingMemoryBound(to: Float.self) {
+                        memcpy(dst, scratch, n * MemoryLayout<Float>.size)
+                    }
+                }
+                return noErr
             }
-            return noErr
-        }
 
-        outEng.attach(srcNode)
-        outEng.connect(srcNode, to: outEng.mainMixerNode, format: srcFmt)
+            outEng.attach(srcNode)
+            outEng.connect(srcNode, to: outEng.mainMixerNode, format: srcFmt)
+        }
 
         // Start Socket I/O thread before starting audio engines
         lastStart = (inputDeviceID, outputDeviceID, socketPath)
@@ -340,12 +409,14 @@ final class CoreAudioBridge: ObservableObject {
 
         do {
             try inEng.start()
-            try outEng.start()
+            try outEng?.start()
             self.inEngine = inEng
             self.outEngine = outEng
             self.isRunning = true
             startMeterTimer()
-            for (name, eng) in [("in", inEng), ("out", outEng)] {
+            var observed: [(String, AVAudioEngine)] = [("in", inEng)]
+            if let outEng = outEng { observed.append(("out", outEng)) }
+            for (name, eng) in observed {
                 let tok = NotificationCenter.default.addObserver(
                     forName: .AVAudioEngineConfigurationChange, object: eng, queue: .main
                 ) { [weak self] _ in
@@ -353,11 +424,12 @@ final class CoreAudioBridge: ObservableObject {
                 }
                 diagObservers.append(tok)
             }
-            diagLine("start hwInFmt=\(hwInFmt) outFmt=\(outEng.outputNode.outputFormat(forBus: 0))")
+            let outDesc = outEng.map { "\($0.outputNode.outputFormat(forBus: 0))" } ?? "feed"
+            diagLine("start feed=\(useFeed ? 1 : 0) hwInFmt=\(hwInFmt) outFmt=\(outDesc)")
         } catch {
             endRun()
             inEng.stop()
-            outEng.stop()
+            outEng?.stop()
             errorMessage = "Audio engine start failed: \(error.localizedDescription)"
         }
     }
@@ -391,6 +463,7 @@ final class CoreAudioBridge: ObservableObject {
             outEngine = nil
         }
         sockThread = nil
+        feedDevice = 0
         inRing.reset()
         outRing.reset()
         isRunning = false
@@ -610,11 +683,15 @@ final class CoreAudioBridge: ObservableObject {
         var dRtMax = 0.0, dRtSum = 0.0
         var dDropIn = 0, dDropOut = 0, dPadOut = 0
         var lowWater = Int.max, lowCount = 0
+        // Feed mode: the worker cannot remove audio from the driver ring. It skips chunks instead.
+        let feedDev = feedDevice
+        var feedDraining = false
+        var feedFails = 0
 
         while runActive(gen) {
             let nowT = Date().timeIntervalSince1970
             if nowT - dT0 >= 1.0 {
-                diagLine("in[\(dInMin == Int.max ? 0 : dInMin)..\(dInMax)] out[\(dOutMin == Int.max ? 0 : dOutMin)..\(dOutMax)] chunks=\(dChunks) rtAvgMs=\(String(format: "%.1f", dChunks > 0 ? dRtSum / Double(dChunks) : 0)) rtMaxMs=\(String(format: "%.1f", dRtMax)) zeroFill=\(diagZeroFill) underruns=\(diagUnderruns) tap=\(diagTapFrames) src=\(diagSrcFrames) cfg=\(diagCfgChanges) dropIn=\(dDropIn) dropOut=\(dDropOut) padOut=\(dPadOut)")
+                diagLine("in[\(dInMin == Int.max ? 0 : dInMin)..\(dInMax)] out[\(dOutMin == Int.max ? 0 : dOutMin)..\(dOutMax)] feed=\(feedDev != 0 ? 1 : 0) chunks=\(dChunks) rtAvgMs=\(String(format: "%.1f", dChunks > 0 ? dRtSum / Double(dChunks) : 0)) rtMaxMs=\(String(format: "%.1f", dRtMax)) zeroFill=\(diagZeroFill) underruns=\(diagUnderruns) tap=\(diagTapFrames) src=\(diagSrcFrames) cfg=\(diagCfgChanges) dropIn=\(dDropIn) dropOut=\(dDropOut) padOut=\(dPadOut)")
                 dT0 = nowT
                 dInMin = Int.max; dInMax = 0; dOutMin = Int.max; dOutMax = 0; dChunks = 0; dRtMax = 0; dRtSum = 0
                 diagZeroFill = 0; diagUnderruns = 0; dDropIn = 0; dDropOut = 0; dPadOut = 0
@@ -662,14 +739,41 @@ final class CoreAudioBridge: ObservableObject {
                     soundCheckBuf.append(contentsOf: outChunk)
                 }
             }
-            let outBefore = outRing.available()
+            // Fill level of the queue that the output reads: the app ring, or the driver feed ring.
+            var outBefore: Int
+            var feedChunkFailed = false
+            if feedDev != 0 {
+                if let level = feedLevel(feedDev) {
+                    outBefore = level
+                } else {
+                    outBefore = 0
+                    feedChunkFailed = true
+                }
+            } else {
+                outBefore = outRing.available()
+            }
+            var skipChunk = false
             if outBefore > outMaxSamples {
-                dDropOut += outRing.discard(outBefore - outTargetSamples)
+                if feedDev != 0 {
+                    // Skip chunks until the driver ring is down to the target level.
+                    feedDraining = true
+                } else {
+                    dDropOut += outRing.discard(outBefore - outTargetSamples)
+                    outBefore = outTargetSamples
+                }
+            }
+            if feedDraining {
+                if outBefore > outTargetSamples {
+                    skipChunk = true
+                    dDropOut += chunkSamples
+                } else {
+                    feedDraining = false
+                }
             }
             lowWater = min(lowWater, outBefore)
             lowCount += 1
-            var copies = 1
-            if lowCount >= lowWindowChunks && latestOutRMS < quietRMS && outBefore <= outMaxSamples {
+            var copies = skipChunk ? 0 : 1
+            if !skipChunk && lowCount >= lowWindowChunks && latestOutRMS < quietRMS && outBefore <= outMaxSamples {
                 if lowWater > outLowMaxSamples {
                     copies = 0
                     dDropOut += chunkSamples
@@ -680,9 +784,25 @@ final class CoreAudioBridge: ObservableObject {
                 lowWater = Int.max; lowCount = 0
             }
             for _ in 0..<copies {
-                outChunk.withUnsafeBufferPointer { ptr in
-                    outRing.write(ptr.baseAddress!, count: chunkSamples)
+                if feedDev != 0 {
+                    if !feedSend(feedDev, outChunk) { feedChunkFailed = true }
+                } else {
+                    outChunk.withUnsafeBufferPointer { ptr in
+                        outRing.write(ptr.baseAddress!, count: chunkSamples)
+                    }
                 }
+            }
+            if feedDev != 0 { feedFails = feedChunkFailed ? feedFails + 1 : 0 }
+            // The driver can go away, for example after the audio system restarted.
+            // About 0.5 seconds of errors in a row: stop. Never fall back to playback on its own.
+            if feedFails >= 25 {
+                diagLine("feed failed, stopping")
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.runActive(gen) else { return }
+                    self.stop()
+                    self.errorMessage = "The ClearMic driver stopped answering, so the live mic stopped. Start the live mic again."
+                }
+                break
             }
             let rt = (Date().timeIntervalSince1970 - rt0) * 1000
             dRtSum += rt; dRtMax = max(dRtMax, rt); dChunks += 1

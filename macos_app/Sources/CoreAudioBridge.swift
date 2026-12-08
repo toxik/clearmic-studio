@@ -195,11 +195,16 @@ final class CoreAudioBridge: ObservableObject {
     private let inMaxSamples = 960 * 4      // More than 80 ms waits for the engine: skip to the newest 20 ms.
     // The worker keeps the lowest output level of each second between these two values.
     // That spare audio covers an engine block that comes late.
-    private let outLowMinSamples = 960      // Less than 20 ms spare: repeat a quiet chunk.
-    private let outLowMaxSamples = 960 * 2  // More than 40 ms spare: drop a quiet chunk.
+    // The user selects the upper value: 40 ms (default) or 30 ms. The lower value is 20 ms less.
+    static let spareMaxKey = "spareMaxMs"
+    static let spareMaxDefaultMs = 40
+    /// Reads the selected upper limit of the spare audio, in samples. Safe on each thread.
+    private static func spareMaxSamples() -> Int {
+        let ms = UserDefaults.standard.integer(forKey: spareMaxKey)
+        return (ms == 30 ? 30 : spareMaxDefaultMs) * 48
+    }
     private let lowWindowChunks = 50        // 1 second.
-    private let outMaxSamples = 960 * 6     // More than 120 ms waits for the output: skip to 40 ms.
-    private let outTargetSamples = 960 * 2
+    private let outMaxSamples = 960 * 6     // More than 120 ms waits for the output: skip to the upper spare value.
     private let quietRMS: Float = 0.002
 
     // Recording buffers for enrollment & sound check
@@ -691,6 +696,11 @@ final class CoreAudioBridge: ObservableObject {
         var dRtMax = 0.0, dRtSum = 0.0
         var dDropIn = 0, dDropOut = 0, dPadOut = 0
         var lowWater = Int.max, lowCount = 0
+        // Less spare audio than the lower value: repeat a quiet chunk. More than the upper value: drop one.
+        var outLowMaxSamples = Self.spareMaxSamples()
+        var outLowMinSamples = outLowMaxSamples - chunkSamples
+        var outTargetSamples = outLowMaxSamples
+        diagLine("spare \(outLowMinSamples / 48)..\(outLowMaxSamples / 48) ms")
         // Feed mode: the worker cannot remove audio from the driver ring. It skips chunks instead.
         let feedDev = feedDevice
         var feedDraining = false
@@ -790,6 +800,14 @@ final class CoreAudioBridge: ObservableObject {
                     dPadOut += chunkSamples
                 }
                 lowWater = Int.max; lowCount = 0
+                // Read the setting again, so that a change applies while the live mic runs.
+                let newMax = Self.spareMaxSamples()
+                if newMax != outLowMaxSamples {
+                    outLowMaxSamples = newMax
+                    outLowMinSamples = newMax - chunkSamples
+                    outTargetSamples = newMax
+                    diagLine("spare \(outLowMinSamples / 48)..\(outLowMaxSamples / 48) ms")
+                }
             }
             for _ in 0..<copies {
                 if feedDev != 0 {

@@ -91,6 +91,7 @@ struct ContentView: View {
     @AppStorage(kMenuBarModeKey) private var menuBarMode: Bool = false
     @AppStorage("largeBlocks") private var largeBlocks: Bool = false
     @AppStorage("keepGPUFast") private var keepGPUFast: Bool = false
+    @AppStorage(CoreAudioBridge.spareMaxKey) private var spareMaxMs: Int = CoreAudioBridge.spareMaxDefaultMs
 
     @State private var isRunning: Bool = false
     @State private var engineReady: Bool = false
@@ -453,7 +454,22 @@ struct ContentView: View {
             .toggleStyle(.switch)
             .controlSize(.small)
             .onChange(of: keepGPUFast) { pushConfig() }
-            .help("macOS slows the graphics processor when the load comes in short bursts. A small extra load for 3 seconds in each 17 seconds prevents that.")
+            .help("macOS slows the graphics processor when the load comes in short bursts. A small continuous extra load prevents that.")
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Spare audio").font(Typo.strong)
+                Picker("Spare audio", selection: $spareMaxMs) {
+                    Text("20 to 40 ms").tag(40)
+                    Text("10 to 30 ms").tag(30)
+                }
+                .pickerStyle(.radioGroup)
+                .horizontalRadioGroupLayout()
+                .labelsHidden()
+                .controlSize(.small)
+                Text("Covers engine blocks that come late. The lower range has 10 ms less delay. Use it only if the audio has no gaps.")
+                    .font(Typo.caption)
+                    .foregroundStyle(Palette.muted)
+            }
+            .help("The app keeps this much processed audio ready for the virtual mic. It adjusts the amount only in quiet moments.")
         }
     }
 

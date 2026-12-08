@@ -1,10 +1,15 @@
 """Keeps the graphics processor in its fast state while the live mic runs.
 
 macOS lowers the speed of the graphics processor when the load comes in short
-bursts with pauses, which is how a real-time audio engine works. The engine
-then needs about twice the time for each block. A few seconds of continuous
-small work bring the fast state back for about 20 seconds. This helper does
-such a burst at a fixed interval. It stops when its parent process stops.
+bursts with pauses, which is how a real-time audio engine works. A continuous
+small load next to the engine keeps the fast state.
+
+The first version did a burst of 3 s and then a pause of 14 s. The live log
+showed about 13 ms for each block in the burst and about 18 ms in the pause.
+The default is now a continuous load, which uses about 40 percent of one
+processor core. A pause above zero brings the old cycle back.
+
+This helper stops when its parent process stops.
 """
 
 import os
@@ -14,7 +19,7 @@ import time
 import mlx.core as mx
 
 BURST_S = float(sys.argv[1]) if len(sys.argv) > 1 else 3.0
-PAUSE_S = float(sys.argv[2]) if len(sys.argv) > 2 else 14.0
+PAUSE_S = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
 
 
 def main() -> None:

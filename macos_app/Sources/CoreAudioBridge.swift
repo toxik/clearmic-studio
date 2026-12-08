@@ -84,7 +84,9 @@ final class CoreAudioBridge: ObservableObject {
     @Published var soundCheckProgress: Double = 0.0
     @Published var errorMessage: String? = nil
 
-    private var inEngine: AVAudioEngine?
+    // Live microphone: a direct HAL capture of the selected device. It does not use AVAudioEngine,
+    // because AVAudioEngine also opens the default output, and a change there stops the input.
+    private var inCapture: DirectMicCapture?
     private var outEngine: AVAudioEngine?
     private let inRing = FloatRingBuffer(capacity: 48000)
     private let outRing = FloatRingBuffer(capacity: 48000)
@@ -176,16 +178,56 @@ final class CoreAudioBridge: ObservableObject {
         }
     }
 
-    /// Starts the audio engines again after macOS changed the device configuration,
-    /// for example when a different app changes the sample rate of the microphone.
-    private func handleConfigChange(engine: AVAudioEngine, name: String, startFormat: AVAudioFormat?) {
+    /// The output engine (playback path only) got a configuration change from macOS.
+    private func handleConfigChange(engine: AVAudioEngine, name: String) {
         diagCfgChanges += 1
-        let fmtNow = (name == "in") ? engine.inputNode.inputFormat(forBus: 0) : nil
-        let changed = !engine.isRunning || (startFormat != nil && fmtNow != startFormat)
+        let changed = !engine.isRunning
         diagLine("config change on \(name) engine, running=\(engine.isRunning), restart=\(changed)")
         // macOS also sends this notification right after a normal start. Ignore that one.
         guard changed, isRunning else { return }
         interrupted("config change", message: "The audio setup changed, so the live mic stopped. Start the live mic again.")
+    }
+
+    /// The direct microphone capture reports an event. Ignore it if a newer run exists.
+    private func handleCaptureEvent(_ event: DirectMicCapture.Event, gen: Int) {
+        guard runActive(gen) else { return }
+        switch event {
+        case .deviceDied:
+            diagLine("microphone device is gone")
+            interrupted("microphone gone", message: "The microphone is not available, so the live mic stopped. Start the live mic again.")
+        case .formatChanged:
+            diagLine("microphone format changed")
+            interrupted("microphone format change", message: "The microphone format changed, so the live mic stopped. Start the live mic again.")
+        case .startFailed(let message):
+            diagLine("microphone start failed: \(message)")
+            stop()
+            errorMessage = message
+        }
+    }
+
+    /// Takes 48 kHz mono samples from the capture thread: cleans them, updates the meter,
+    /// records them for enrollment, and puts them into the input ring.
+    private func ingestMic(_ ch: UnsafeMutablePointer<Float>, _ n: Int, ioFrames: Int) {
+        diagTapFrames = ioFrames
+        // Sanitize non-finite samples (e.g. Continuity Camera iPhone mic connect glitches)
+        // and compute input RMS for the live meter.
+        var sumSq: Float = 0
+        for i in 0..<n {
+            var v = ch[i]
+            if !v.isFinite {
+                v = 0
+                ch[i] = 0
+            }
+            sumSq += v * v
+        }
+        latestInRMS = sqrtf(sumSq / Float(n))
+        // If recording a 5 s voice print, keep the raw 48 kHz audio.
+        recLock.withLockUnchecked {
+            if enrollingActive {
+                enrollBuf.append(contentsOf: UnsafeBufferPointer(start: ch, count: n))
+            }
+        }
+        inRing.write(ch, count: n)
     }
 
     private func deviceUID(_ dev: AudioDeviceID) -> String? {
@@ -298,7 +340,6 @@ final class CoreAudioBridge: ObservableObject {
         inRing.reset()
         outRing.reset()
 
-        let inEng = AVAudioEngine()
         // Use the private feed if the driver supports it. If not, play the voice to the device.
         let useFeed = supportsFeed(outputDeviceID)
         // An automatic restart must never use the playback path.
@@ -308,23 +349,6 @@ final class CoreAudioBridge: ObservableObject {
         }
         feedDevice = useFeed ? outputDeviceID : 0
         let outEng: AVAudioEngine? = useFeed ? nil : AVAudioEngine()
-
-        // Bind input engine to selected physical microphone
-        if let inAU = inEng.inputNode.audioUnit {
-            var dev = inputDeviceID
-            let st = AudioUnitSetProperty(
-                inAU,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &dev,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            if st != noErr {
-                errorMessage = "Could not select input microphone (CoreAudio error \(st))."
-                return
-            }
-        }
 
         // Bind output engine to selected output (e.g. BlackHole 2ch)
         if let outAU = outEng?.outputNode.audioUnit {
@@ -338,84 +362,31 @@ final class CoreAudioBridge: ObservableObject {
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
             if st != noErr {
+                feedDevice = 0
                 errorMessage = "Could not select output device (CoreAudio error \(st))."
                 return
             }
         }
 
-        // 1. Setup Input Capture Tap -> convert ANY mic rate/channels to 48 kHz mono float32!
-        let hwInFmt = inEng.inputNode.inputFormat(forBus: 0)
-        guard hwInFmt.sampleRate > 0 && hwInFmt.channelCount > 0 else {
-            errorMessage = "Selected microphone returned an invalid audio format."
+        // 1. Input: capture the selected microphone directly with the HAL.
+        // The capture delivers 48 kHz mono float32 samples to `ingestMic`.
+        let cap: DirectMicCapture
+        do {
+            cap = try DirectMicCapture(deviceID: inputDeviceID)
+        } catch {
+            feedDevice = 0
+            errorMessage = (error as? MicCaptureError)?.message ?? "Could not open the selected microphone."
             return
         }
-        guard let targetFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: hwInFmt, to: targetFmt) else {
-            errorMessage = "Could not initialize 48 kHz sample-rate converter."
-            return
-        }
-
-        // A tap delivers about 100 ms of audio at a time. A sink node gets each I/O buffer
-        // (about 10 ms), so the audio does not wait in the tap.
-        let convCap: AVAudioFrameCount = 16384
-        guard let convOut = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: convCap) else {
-            errorMessage = "Could not allocate the input conversion buffer."
-            return
-        }
-        let sinkNode = AVAudioSinkNode { [weak self] _, frameCount, audioBufferList -> OSStatus in
-            guard let self = self else { return noErr }
-            guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: hwInFmt, bufferListNoCopy: audioBufferList) else { return noErr }
-            pcmBuf.frameLength = frameCount
-            self.diagTapFrames = Int(frameCount)
-            let ratio = 48000.0 / hwInFmt.sampleRate
-            let outCap = AVAudioFrameCount(ceil(Double(pcmBuf.frameLength) * ratio) + 64)
-            guard outCap <= convCap else { return noErr }
-            let outBuf = convOut
-            outBuf.frameLength = 0
-            var err: NSError?
-            var consumed = false
-            converter.convert(to: outBuf, error: &err) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return pcmBuf
-            }
-            guard err == nil, let ch = outBuf.floatChannelData?[0] else { return noErr }
-            let n = Int(outBuf.frameLength)
-            if n > 0 {
-                // Sanitize non-finite samples (e.g. Continuity Camera iPhone mic connect glitches)
-                // and compute input RMS for live meter
-                var sumSq: Float = 0
-                for i in 0..<n {
-                    var v = ch[i]
-                    if !v.isFinite {
-                        v = 0
-                        ch[i] = 0
-                    }
-                    sumSq += v * v
-                }
-                self.latestInRMS = sqrtf(sumSq / Float(n))
-
-                // If recording a 5s voice print, stash raw 48k audio
-                self.recLock.withLock {
-                    if self.enrollingActive {
-                        let ptr = UnsafeBufferPointer(start: ch, count: n)
-                        self.enrollBuf.append(contentsOf: ptr)
-                    }
-                }
-                self.inRing.write(ch, count: n)
-            }
-            return noErr
-        }
-        inEng.attach(sinkNode)
-        inEng.connect(inEng.inputNode, to: sinkNode, format: hwInFmt)
+        let hwCfg = cap.config
 
         // 2. Setup Output Source Node (48 kHz mono -> output device mixer handles stereo duplication + rate!)
         // In feed mode there is no output engine and no source node.
-        let srcFmt = targetFmt
+        guard let srcFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false) else {
+            feedDevice = 0
+            errorMessage = "Could not create the 48 kHz output format."
+            return
+        }
         var scratch = [Float](repeating: 0, count: 4096)
         if let outEng = outEng {
             let srcNode = AVAudioSourceNode(format: srcFmt) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
@@ -456,29 +427,39 @@ final class CoreAudioBridge: ObservableObject {
         self.sockThread = th
         th.start()
 
+        cap.onSamples = { [weak self] ch, n, ioFrames in
+            self?.ingestMic(ch, n, ioFrames: ioFrames)
+        }
+        cap.onDiag = { [weak self] text in self?.diagLine(text) }
+        cap.onEvent = { [weak self] event in
+            self?.handleCaptureEvent(event, gen: gen)
+        }
+
         do {
-            try inEng.start()
             try outEng?.start()
-            self.inEngine = inEng
+            self.inCapture = cap
             self.outEngine = outEng
             self.isRunning = true
             startMeterTimer()
-            var observed: [(String, AVAudioEngine)] = [("in", inEng)]
-            if let outEng = outEng { observed.append(("out", outEng)) }
-            for (name, eng) in observed {
+            // Only the output engine of the playback path has a configuration observer.
+            // The HAL capture reports its own device events.
+            if let outEng = outEng {
                 let tok = NotificationCenter.default.addObserver(
-                    forName: .AVAudioEngineConfigurationChange, object: eng, queue: .main
+                    forName: .AVAudioEngineConfigurationChange, object: outEng, queue: .main
                 ) { [weak self] _ in
-                    self?.handleConfigChange(engine: eng, name: name, startFormat: name == "in" ? hwInFmt : nil)
+                    self?.handleConfigChange(engine: outEng, name: "out")
                 }
                 diagObservers.append(tok)
             }
+            // The HAL start runs in the background. The main thread does not wait for it.
+            cap.start()
             let outDesc = outEng.map { "\($0.outputNode.outputFormat(forBus: 0))" } ?? "feed"
-            diagLine("start feed=\(useFeed ? 1 : 0) hwInFmt=\(hwInFmt) outFmt=\(outDesc)")
+            diagLine("start feed=\(useFeed ? 1 : 0) src=hal rate=\(hwCfg.sampleRate) buffers=\(hwCfg.buffers) kind=\(hwCfg.kind) outFmt=\(outDesc)")
         } catch {
             endRun()
-            inEng.stop()
+            cap.shutdown()
             outEng?.stop()
+            feedDevice = 0
             errorMessage = "Audio engine start failed: \(error.localizedDescription)"
         }
     }
@@ -504,10 +485,9 @@ final class CoreAudioBridge: ObservableObject {
         meterTimer?.invalidate()
         meterTimer = nil
 
-        if let inEng = inEngine {
-            inEng.stop()
-            inEngine = nil
-        }
+        // Does not wait: the HAL stop and destroy calls run on a background queue.
+        inCapture?.shutdown()
+        inCapture = nil
         if let outEng = outEngine {
             outEng.stop()
             outEngine = nil

@@ -80,6 +80,14 @@ PRESETS = {
         "use_voxlock": True,
         "algo_ms": 65.3,
     },
+    "natural_light": {
+        "label": "Natural Light Load 1-Pass (~94 ms)",
+        "lookahead": 0,
+        "block_frames": 4,
+        "passes": 1,
+        "use_voxlock": True,
+        "algo_ms": 85.3,
+    },
     "denoise_only": {
         "label": "Denoise Only (~62 ms)",
         "lookahead": 2,
@@ -232,6 +240,7 @@ class LiveBroadcastProcessor:
 
     def _reset_streams(self) -> None:
         self._close_dsp()
+        self.in_hold = np.zeros(0, dtype=np.float32)
         cfg = PRESETS[self.preset_id]
         iso = self.inw_la2 if cfg["lookahead"] == 2 else self.inw_la0
         self.inw_stream = iso.stream(block_frames=cfg["block_frames"], cache_frames=576)
@@ -327,7 +336,18 @@ class LiveBroadcastProcessor:
             x_scaled = np.clip(x_in * in_scale, -0.95, 0.95).astype(np.float32)
 
             # Stage 1A: Inworld Realtime MLX 48 kHz
-            y48 = self.inw_stream.push(x_scaled)
+            # The app sends 20 ms chunks. For a larger block, hold the input until one
+            # full block is ready, so that the models run one time for each block.
+            need = PRESETS[self.preset_id]["block_frames"] * 480
+            if need > len(x_scaled):
+                self.in_hold = np.concatenate([self.in_hold, x_scaled])
+                if len(self.in_hold) >= need:
+                    y48 = self.inw_stream.push(self.in_hold)
+                    self.in_hold = np.zeros(0, dtype=np.float32)
+                else:
+                    y48 = np.zeros(0, dtype=np.float32)
+            else:
+                y48 = self.inw_stream.push(x_scaled)
 
             if len(y48):
                 if not self.use_voxlock:

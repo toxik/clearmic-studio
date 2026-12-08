@@ -2,6 +2,8 @@
 // Creates "ClearMic Virtual Mic" (48 kHz, 2-ch float32 loopback virtual mic).
 // ClearMic Studio writes cleaned 48 kHz voice to its output side; Zoom, Google Meet,
 // Discord, and System Settings read it from its input side as a standard microphone.
+// A new app can also send audio through a private feed property (see "Private feed" below).
+// An old app that plays to the output stream still works.
 // Output cannot be auto-selected as default system speakers (DeviceCanBeDefaultDevice=0),
 // so it never hijacks your AirPods or speakers.
 
@@ -11,6 +13,7 @@
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -39,6 +42,20 @@ enum {
 #define kRingMask           (kRingFrames - 1)
 #define kZeroStampPeriod    16384  // Frames per zero-timestamp cycle
 
+// Private feed. The app sends mono 48 kHz float32 audio with a custom device property.
+// This way the app does not play audio, so per-app audio capture tools do not see it.
+// Property selectors (all on the device object, global scope, main element):
+//   'cmfd'  write only. Value is a CFData with float32 mono samples. Max kFeedMaxSamples.
+//   'cmfl'  read only. Value is a CFNumber with the number of samples that wait in the feed ring.
+//   'cmfv'  read only. Value is a CFNumber with the feed protocol version.
+#define kFeedProtocolVersion 1
+#define kFeedSel_Data        'cmfd'
+#define kFeedSel_Level       'cmfl'
+#define kFeedSel_Version     'cmfv'
+#define kFeedCustomCount     3
+#define kFeedMaxAhead        (kRingFrames / 2)  // Most samples that can wait for the readers
+#define kFeedMaxSamples      4096   // Largest blob that one write accepts (~85 ms)
+
 // Global driver state
 static AudioServerPlugInHostRef gHost = NULL;
 static pthread_mutex_t          gStateMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -53,6 +70,10 @@ static Float64                  gAnchorSampleTime = 0.0;
 static os_unfair_lock           gRingLock = OS_UNFAIR_LOCK_INIT;
 static float                    gRingBuf[kRingFrames * kNumChannels];
 static SInt64                   gLastWriteEnd = 0;  // Sample time after the last written frame
+
+// Private feed state. The feed writes to the loopback ring, so each reader gets the same audio.
+static SInt64                   gLastReadEnd = 0;   // Sample time after the newest frame that a reader took
+static _Atomic uint32_t         gFeedAccepting = 0; // 1 while a client runs IO on the device
 
 // Forward declarations
 static HRESULT  CM_QueryInterface(void* inDriver, REFIID inUUID, LPVOID* outInterface);
@@ -167,6 +188,8 @@ static OSStatus CM_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPl
     memset(gRingBuf, 0, sizeof(gRingBuf));
     gLastWriteEnd = 0;
     gOutputActive = 0;
+    gLastReadEnd = 0;
+    atomic_store(&gFeedAccepting, 0);
     return noErr;
 }
 
@@ -198,6 +221,57 @@ static OSStatus CM_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef i
 static OSStatus CM_AbortDeviceConfigurationChange(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt64 inChangeAction, void* inChangeInfo) {
     (void)inDriver; (void)inDeviceObjectID; (void)inChangeAction; (void)inChangeInfo;
     return noErr;
+}
+
+// MARK: - Private Feed
+
+// Writes mono samples to the loopback ring, after the audio that is already there.
+// Call it from a non-IO thread. Returns the samples it kept.
+// The ring uses the device sample time as its index, so the readers do not consume the data.
+static UInt32 FeedWrite(const float* src, UInt32 count) {
+    if (!atomic_load_explicit(&gFeedAccepting, memory_order_acquire)) return 0;
+    os_unfair_lock_lock(&gRingLock);
+    // If the readers passed the end of the audio, start again at the read position.
+    // Clear the frames between the two positions. Old audio must not play again.
+    if (gLastWriteEnd < gLastReadEnd) {
+        SInt64 gap = gLastReadEnd - gLastWriteEnd;
+        if (gap >= kRingFrames) {
+            memset(gRingBuf, 0, sizeof(gRingBuf));
+        } else {
+            for (SInt64 t = gLastWriteEnd; t < gLastReadEnd; ++t) {
+                UInt32 idx = (UInt32)((UInt64)t & kRingMask) * kNumChannels;
+                gRingBuf[idx] = 0.0f;
+                gRingBuf[idx + 1] = 0.0f;
+            }
+        }
+        gLastWriteEnd = gLastReadEnd;
+    }
+    // If too much audio waits, drop the new samples.
+    SInt64 ahead = gLastWriteEnd - gLastReadEnd;
+    UInt32 n = (ahead + (SInt64)count <= kFeedMaxAhead) ? count : 0;
+    for (UInt32 i = 0; i < n; ++i) {
+        float v = src[i];
+        if (!isfinite(v)) v = 0.0f;
+        UInt32 idx = (UInt32)((UInt64)(gLastWriteEnd + i) & kRingMask) * kNumChannels;
+        gRingBuf[idx]     = v;
+        gRingBuf[idx + 1] = v;
+    }
+    gLastWriteEnd += n;
+    os_unfair_lock_unlock(&gRingLock);
+    return n;
+}
+
+// Returns the number of samples that wait for the reader that is furthest ahead.
+static UInt32 FeedLevel(void) {
+    os_unfair_lock_lock(&gRingLock);
+    SInt64 lvl = gLastWriteEnd - gLastReadEnd;
+    os_unfair_lock_unlock(&gRingLock);
+    if (lvl < 0) lvl = 0;
+    return (UInt32)lvl;
+}
+
+static Boolean IsFeedSelector(AudioObjectPropertySelector sel) {
+    return sel == kFeedSel_Data || sel == kFeedSel_Level || sel == kFeedSel_Version;
 }
 
 // MARK: - Property Helpers
@@ -273,6 +347,10 @@ static Boolean HasStreamProperty(const AudioObjectPropertyAddress* a) {
 
 static Boolean CM_HasProperty(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress) {
     (void)inDriver; (void)inClientProcessID;
+    if (inAddress->mSelector == kAudioObjectPropertyCustomPropertyInfoList) {
+        return (inObjectID >= kObjectID_PlugIn && inObjectID <= kObjectID_Stream_Output);
+    }
+    if (inObjectID == kObjectID_Device && IsFeedSelector(inAddress->mSelector)) return true;
     switch (inObjectID) {
         case kObjectID_PlugIn: return HasPlugInProperty(inAddress);
         case kObjectID_Device: return HasDeviceProperty(inAddress);
@@ -283,14 +361,23 @@ static Boolean CM_HasProperty(AudioServerPlugInDriverRef inDriver, AudioObjectID
 }
 
 static OSStatus CM_IsPropertySettable(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress, Boolean* outIsSettable) {
-    (void)inDriver; (void)inObjectID; (void)inClientProcessID; (void)inAddress;
-    *outIsSettable = false;
+    (void)inDriver; (void)inClientProcessID;
+    *outIsSettable = (inObjectID == kObjectID_Device && inAddress->mSelector == kFeedSel_Data);
     return noErr;
 }
 
 static OSStatus CM_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress, UInt32 inQualifierDataSize, const void* inQualifierData, UInt32* outDataSize) {
     (void)inDriver; (void)inClientProcessID; (void)inQualifierDataSize; (void)inQualifierData;
     *outDataSize = 0;
+
+    if (inAddress->mSelector == kAudioObjectPropertyCustomPropertyInfoList) {
+        *outDataSize = (inObjectID == kObjectID_Device) ? kFeedCustomCount * sizeof(AudioServerPlugInCustomPropertyInfo) : 0;
+        return noErr;
+    }
+    if (inObjectID == kObjectID_Device && IsFeedSelector(inAddress->mSelector)) {
+        *outDataSize = sizeof(CFPropertyListRef);
+        return noErr;
+    }
 
     if (inObjectID == kObjectID_PlugIn) {
         switch (inAddress->mSelector) {
@@ -381,6 +468,39 @@ static OSStatus CM_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver, Audi
 static OSStatus CM_GetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress, UInt32 inQualifierDataSize, const void* inQualifierData, UInt32 inDataSize, UInt32* outDataSize, void* outData) {
     (void)inDriver; (void)inClientProcessID;
     *outDataSize = 0;
+
+    if (inAddress->mSelector == kAudioObjectPropertyCustomPropertyInfoList) {
+        if (inObjectID != kObjectID_Device) return noErr;
+        // Each custom property carries a CFPropertyList (CFData or CFNumber) and no qualifier.
+        AudioServerPlugInCustomPropertyInfo info[kFeedCustomCount] = {
+            { kFeedSel_Data,    kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
+            { kFeedSel_Level,   kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
+            { kFeedSel_Version, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
+        };
+        UInt32 max = inDataSize / sizeof(AudioServerPlugInCustomPropertyInfo);
+        if (max > kFeedCustomCount) max = kFeedCustomCount;
+        memcpy(outData, info, max * sizeof(AudioServerPlugInCustomPropertyInfo));
+        *outDataSize = max * sizeof(AudioServerPlugInCustomPropertyInfo);
+        return noErr;
+    }
+    if (inObjectID == kObjectID_Device && IsFeedSelector(inAddress->mSelector)) {
+        if (inDataSize < sizeof(CFPropertyListRef)) return kAudioHardwareBadPropertySizeError;
+        // The host releases the value that it gets here, so return a new object.
+        CFPropertyListRef value = NULL;
+        if (inAddress->mSelector == kFeedSel_Level) {
+            SInt32 level = (SInt32)FeedLevel();
+            value = CFNumberCreate(NULL, kCFNumberSInt32Type, &level);
+        } else if (inAddress->mSelector == kFeedSel_Version) {
+            SInt32 version = kFeedProtocolVersion;
+            value = CFNumberCreate(NULL, kCFNumberSInt32Type, &version);
+        } else {
+            value = CFDataCreate(NULL, NULL, 0); // The data property is write only.
+        }
+        if (value == NULL) return kAudioHardwareUnspecifiedError;
+        *(CFPropertyListRef*)outData = value;
+        *outDataSize = sizeof(CFPropertyListRef);
+        return noErr;
+    }
 
     if (inObjectID == kObjectID_PlugIn) {
         switch (inAddress->mSelector) {
@@ -548,8 +668,27 @@ static OSStatus CM_GetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObj
 }
 
 static OSStatus CM_SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress, UInt32 inQualifierDataSize, const void* inQualifierData, UInt32 inDataSize, const void* inData) {
-    (void)inDriver; (void)inObjectID; (void)inClientProcessID; (void)inAddress;
-    (void)inQualifierDataSize; (void)inQualifierData; (void)inDataSize; (void)inData;
+    (void)inDriver; (void)inClientProcessID;
+    (void)inQualifierDataSize; (void)inQualifierData;
+    if (inObjectID == kObjectID_Device && inAddress->mSelector == kFeedSel_Data) {
+        if (inData == NULL || inDataSize != sizeof(CFPropertyListRef)) return kAudioHardwareBadPropertySizeError;
+        CFPropertyListRef value = *(const CFPropertyListRef*)inData;
+        if (value == NULL || CFGetTypeID(value) != CFDataGetTypeID()) return kAudioHardwareIllegalOperationError;
+        CFDataRef data = (CFDataRef)value;
+        CFIndex bytes = CFDataGetLength(data);
+        if (bytes < 0 || (bytes % (CFIndex)sizeof(float)) != 0) return kAudioHardwareBadPropertySizeError;
+        UInt32 count = (UInt32)(bytes / (CFIndex)sizeof(float));
+        if (count > kFeedMaxSamples) return kAudioHardwareBadPropertySizeError;
+        if (count == 0) return noErr;
+        // Copy to an aligned buffer. The CFData bytes may not align to 4 bytes.
+        float tmp[kFeedMaxSamples];
+        CFDataGetBytes(data, CFRangeMake(0, bytes), (UInt8*)tmp);
+        FeedWrite(tmp, count);
+        return noErr;
+    }
+    if (inObjectID == kObjectID_Device && IsFeedSelector(inAddress->mSelector)) {
+        return kAudioHardwareIllegalOperationError; // These properties are read only.
+    }
     return kAudioHardwareUnsupportedOperationError;
 }
 
@@ -566,7 +705,9 @@ static OSStatus CM_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
         memset(gRingBuf, 0, sizeof(gRingBuf));
         gLastWriteEnd = 0;
         gOutputActive = 0;
+        gLastReadEnd = 0;
         os_unfair_lock_unlock(&gRingLock);
+        atomic_store_explicit(&gFeedAccepting, 1, memory_order_release);
     }
     gIOClientCount++;
     pthread_mutex_unlock(&gStateMutex);
@@ -578,9 +719,11 @@ static OSStatus CM_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inD
     pthread_mutex_lock(&gStateMutex);
     if (gIOClientCount > 0) gIOClientCount--;
     if (gIOClientCount == 0) {
+        atomic_store_explicit(&gFeedAccepting, 0, memory_order_release);
         os_unfair_lock_lock(&gRingLock);
         memset(gRingBuf, 0, sizeof(gRingBuf));
         gLastWriteEnd = 0;
+        gLastReadEnd = 0;
         gOutputActive = 0;
         os_unfair_lock_unlock(&gRingLock);
     }
@@ -675,6 +818,8 @@ static OSStatus CM_DoIOOperation(
                 samples[f * kNumChannels + 1] = 0.0f;
             }
         }
+        // The private feed uses this position to know how much audio waits.
+        if (start + (SInt64)inIOBufferFrameSize > gLastReadEnd) gLastReadEnd = start + (SInt64)inIOBufferFrameSize;
         os_unfair_lock_unlock(&gRingLock);
     }
     return noErr;

@@ -42,6 +42,7 @@ from scipy import signal
 import soundfile as sf
 import soxr
 
+import dfn3
 import inworld_mlx
 import low_latency_48k as ll
 import speech_gate
@@ -80,6 +81,17 @@ PRESETS = {
         "passes": 1,
         "use_voxlock": True,
         "algo_ms": 65.3,
+    },
+    "natural_dfn": {
+        # DeepFilterNet3 in place of the Inworld model: less delay and no load on the
+        # graphics processor for the noise model. The noise model is much smaller.
+        "label": "Natural Light 1-Pass (~59 ms)",
+        "denoiser": "dfn3",
+        "lookahead": 0,
+        "block_frames": 2,
+        "passes": 1,
+        "use_voxlock": True,
+        "algo_ms": 54.0,
     },
     "denoise_only": {
         "label": "Denoise Only (~62 ms)",
@@ -131,6 +143,8 @@ class LiveBroadcastProcessor:
             precision="hybrid", lookahead_frames=0, block_frames=2, cache_frames=576, kv_bits=8
         )
 
+        emit({"event": "loading", "message": "Loading DeepFilterNet3..."})
+        self.dfn3 = dfn3.DFN3()
         emit({"event": "loading", "message": "Loading VoxLock Metal INT8 LSTM..."})
         self.voxlock = voxlock_mlx.VoxLockMLX(precision="hybrid")
 
@@ -218,6 +232,9 @@ class LiveBroadcastProcessor:
             for i in range(0, len(dummy48), 960):
                 _ = s.push(dummy48[i : i + 960])
             _ = s.flush()
+        s = self.dfn3.stream()
+        for i in range(0, len(dummy48), 960):
+            _ = s.push(dummy48[i : i + 960])
         dummy16 = np.zeros(320 * 6, dtype=np.float32)
         for passes in (1, 2, 3):
             vs = self.voxlock.stream(self.enroll_16k, passes=passes)
@@ -242,8 +259,11 @@ class LiveBroadcastProcessor:
         self._close_dsp()
         self.in_hold = np.zeros(0, dtype=np.float32)
         cfg = PRESETS[self.preset_id]
-        iso = self.inw_la2 if cfg["lookahead"] == 2 else self.inw_la0
-        self.inw_stream = iso.stream(block_frames=self._block_frames(), cache_frames=576)
+        if cfg.get("denoiser") == "dfn3":
+            self.inw_stream = self.dfn3.stream()
+        else:
+            iso = self.inw_la2 if cfg["lookahead"] == 2 else self.inw_la0
+            self.inw_stream = iso.stream(block_frames=self._block_frames(), cache_frames=576)
         self.use_voxlock = cfg["use_voxlock"]
         self.vl_stream = (
             self.voxlock.stream(self.enroll_16k, passes=cfg["passes"]) if self.use_voxlock else None

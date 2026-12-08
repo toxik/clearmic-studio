@@ -32,6 +32,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             dropController: dropController
         )
         let hosting = NSHostingView(rootView: rootView)
+        // Keep only the minimum size rule. With the default options, the hosting view measures
+        // the full content three times for each meter update.
+        hosting.sizingOptions = [.minSize]
         let dropHost = AudioDropHostView(childView: hosting, controller: dropController)
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: 660),

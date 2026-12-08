@@ -31,6 +31,11 @@ final class DaemonClient: ObservableObject {
             let appParent = Bundle.main.bundleURL.deletingLastPathComponent().path
             if FileManager.default.fileExists(atPath: "\(appParent)/engine/live_daemon.py") {
                 self.repoRoot = appParent
+                // Store the folder. A copy of the app in a different folder can then find the engine.
+                UserDefaults.standard.set(appParent, forKey: "engineRoot")
+            } else if let saved = UserDefaults.standard.string(forKey: "engineRoot"),
+                      FileManager.default.fileExists(atPath: "\(saved)/engine/live_daemon.py") {
+                self.repoRoot = saved
             } else {
                 self.repoRoot = FileManager.default.currentDirectoryPath
             }

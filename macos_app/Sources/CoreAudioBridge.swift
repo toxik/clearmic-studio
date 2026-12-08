@@ -96,6 +96,14 @@ final class CoreAudioBridge: ObservableObject {
     private var latestInRMS: Float = 0
     private var latestOutRMS: Float = 0
 
+    // Diagnostic counters. The socket worker writes them to /tmp/clearmic_diag.log each second.
+    private var diagTapFrames: Int = 0
+    private var diagSrcFrames: Int = 0
+    private var diagZeroFill: Int = 0
+    private var diagUnderruns: Int = 0
+    private var diagCfgChanges: Int = 0
+    private var diagObservers: [NSObjectProtocol] = []
+
     func requestMicPermission(completion: @escaping (Bool) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
@@ -179,6 +187,7 @@ final class CoreAudioBridge: ObservableObject {
         let tapFrames = AVAudioFrameCount(max(256, Int(hwInFmt.sampleRate * 0.02)))
         inEng.inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwInFmt) { [weak self] pcmBuf, _ in
             guard let self = self else { return }
+            self.diagTapFrames = Int(pcmBuf.frameLength)
             let ratio = 48000.0 / hwInFmt.sampleRate
             let outCap = AVAudioFrameCount(ceil(Double(pcmBuf.frameLength) * ratio) + 64)
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap) else { return }
@@ -228,7 +237,10 @@ final class CoreAudioBridge: ObservableObject {
             let n = Int(frameCount)
             if n > scratch.count { scratch = [Float](repeating: 0, count: n) }
             let got = self.outRing.read(into: &scratch, count: n)
+            self.diagSrcFrames = n
             if got < n {
+                self.diagZeroFill += n - got
+                self.diagUnderruns += 1
                 for i in got..<n { scratch[i] = 0 }
             }
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
@@ -259,6 +271,16 @@ final class CoreAudioBridge: ObservableObject {
             self.outEngine = outEng
             self.isRunning = true
             startMeterTimer()
+            for (name, eng) in [("in", inEng), ("out", outEng)] {
+                let tok = NotificationCenter.default.addObserver(
+                    forName: .AVAudioEngineConfigurationChange, object: eng, queue: nil
+                ) { [weak self] _ in
+                    self?.diagCfgChanges += 1
+                    self?.diagLine("config change on \(name) engine, running=\(eng.isRunning), inFmt=\(inEng.inputNode.inputFormat(forBus: 0))")
+                }
+                diagObservers.append(tok)
+            }
+            diagLine("start hwInFmt=\(hwInFmt) tapFramesAsked=\(tapFrames) outFmt=\(outEng.outputNode.outputFormat(forBus: 0))")
         } catch {
             shouldRun = false
             inEng.inputNode.removeTap(onBus: 0)
@@ -268,8 +290,23 @@ final class CoreAudioBridge: ObservableObject {
         }
     }
 
+    private func diagLine(_ text: String) {
+        let line = String(format: "%.3f ", Date().timeIntervalSince1970) + text + "\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let path = "/tmp/clearmic_diag.log"
+        if let h = FileHandle(forWritingAtPath: path) {
+            h.seekToEndOfFile()
+            h.write(data)
+            h.closeFile()
+        } else {
+            FileManager.default.createFile(atPath: path, contents: data)
+        }
+    }
+
     func stop() {
         shouldRun = false
+        for tok in diagObservers { NotificationCenter.default.removeObserver(tok) }
+        diagObservers = []
         meterTimer?.invalidate()
         meterTimer = nil
 
@@ -488,11 +525,25 @@ final class CoreAudioBridge: ObservableObject {
         var hdr = UInt32(chunkSamples).littleEndian
         let byteLen = chunkSamples * MemoryLayout<Float>.size
 
+        var dT0 = Date().timeIntervalSince1970
+        var dInMin = Int.max, dInMax = 0, dOutMin = Int.max, dOutMax = 0, dChunks = 0
+        var dRtMax = 0.0, dRtSum = 0.0
+
         while shouldRun {
-            if inRing.available() < chunkSamples {
+            let nowT = Date().timeIntervalSince1970
+            if nowT - dT0 >= 1.0 {
+                diagLine("in[\(dInMin == Int.max ? 0 : dInMin)..\(dInMax)] out[\(dOutMin == Int.max ? 0 : dOutMin)..\(dOutMax)] chunks=\(dChunks) rtAvgMs=\(String(format: "%.1f", dChunks > 0 ? dRtSum / Double(dChunks) : 0)) rtMaxMs=\(String(format: "%.1f", dRtMax)) zeroFill=\(diagZeroFill) underruns=\(diagUnderruns) tap=\(diagTapFrames) src=\(diagSrcFrames) cfg=\(diagCfgChanges)")
+                dT0 = nowT
+                dInMin = Int.max; dInMax = 0; dOutMin = Int.max; dOutMax = 0; dChunks = 0; dRtMax = 0; dRtSum = 0
+                diagZeroFill = 0; diagUnderruns = 0
+            }
+            let inAvail = inRing.available()
+            if inAvail < chunkSamples {
                 usleep(2000) // 2 ms poll wait
                 continue
             }
+            dInMin = min(dInMin, inAvail); dInMax = max(dInMax, inAvail)
+            let rt0 = Date().timeIntervalSince1970
             _ = inRing.read(into: &inChunk, count: chunkSamples)
 
             // Send [uint32 count][float32 payload]
@@ -526,9 +577,13 @@ final class CoreAudioBridge: ObservableObject {
                     soundCheckBuf.append(contentsOf: outChunk)
                 }
             }
+            let outBefore = outRing.available()
             outChunk.withUnsafeBufferPointer { ptr in
                 outRing.write(ptr.baseAddress!, count: chunkSamples)
             }
+            let rt = (Date().timeIntervalSince1970 - rt0) * 1000
+            dRtSum += rt; dRtMax = max(dRtMax, rt); dChunks += 1
+            dOutMin = min(dOutMin, outBefore); dOutMax = max(dOutMax, outBefore)
         }
     }
 

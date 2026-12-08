@@ -46,6 +46,17 @@ final class FloatRingBuffer {
         }
     }
 
+    /// Removes the oldest `n` samples. Returns the number of samples that it removed.
+    @discardableResult
+    func discard(_ n: Int) -> Int {
+        lock.withLock {
+            let take = max(0, min(n, count))
+            readIdx = (readIdx + take) % capacity
+            count -= take
+            return take
+        }
+    }
+
     func read(into dst: UnsafeMutablePointer<Float>, count n: Int) -> Int {
         lock.withLock {
             let take = min(n, count)
@@ -83,6 +94,14 @@ final class CoreAudioBridge: ObservableObject {
     private var sockThread: Thread?
     private var shouldRun: Bool = false
     private let chunkSamples = 960 // 20 ms @ 48 kHz
+
+    // Limits for the audio that waits in the rings. Without them, each engine stall adds
+    // delay that stays until the user stops the live mic.
+    private let inMaxSamples = 960 * 4      // More than 80 ms waits for the engine: skip to the newest 20 ms.
+    private let outSoftSamples = 960 * 3    // More than 60 ms waits for the output: drop quiet chunks.
+    private let outMaxSamples = 960 * 6     // More than 120 ms waits for the output: skip to 40 ms.
+    private let outTargetSamples = 960 * 2
+    private let quietRMS: Float = 0.002
 
     // Recording buffers for enrollment & sound check
     private let recLock = OSAllocatedUnfairLock()
@@ -184,13 +203,23 @@ final class CoreAudioBridge: ObservableObject {
             return
         }
 
-        let tapFrames = AVAudioFrameCount(max(256, Int(hwInFmt.sampleRate * 0.02)))
-        inEng.inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwInFmt) { [weak self] pcmBuf, _ in
-            guard let self = self else { return }
-            self.diagTapFrames = Int(pcmBuf.frameLength)
+        // A tap delivers about 100 ms of audio at a time. A sink node gets each I/O buffer
+        // (about 10 ms), so the audio does not wait in the tap.
+        let convCap: AVAudioFrameCount = 16384
+        guard let convOut = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: convCap) else {
+            errorMessage = "Could not allocate the input conversion buffer."
+            return
+        }
+        let sinkNode = AVAudioSinkNode { [weak self] _, frameCount, audioBufferList -> OSStatus in
+            guard let self = self else { return noErr }
+            guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: hwInFmt, bufferListNoCopy: audioBufferList) else { return noErr }
+            pcmBuf.frameLength = frameCount
+            self.diagTapFrames = Int(frameCount)
             let ratio = 48000.0 / hwInFmt.sampleRate
             let outCap = AVAudioFrameCount(ceil(Double(pcmBuf.frameLength) * ratio) + 64)
-            guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCap) else { return }
+            guard outCap <= convCap else { return noErr }
+            let outBuf = convOut
+            outBuf.frameLength = 0
             var err: NSError?
             var consumed = false
             converter.convert(to: outBuf, error: &err) { _, outStatus in
@@ -202,7 +231,7 @@ final class CoreAudioBridge: ObservableObject {
                 outStatus.pointee = .haveData
                 return pcmBuf
             }
-            guard err == nil, let ch = outBuf.floatChannelData?[0] else { return }
+            guard err == nil, let ch = outBuf.floatChannelData?[0] else { return noErr }
             let n = Int(outBuf.frameLength)
             if n > 0 {
                 // Sanitize non-finite samples (e.g. Continuity Camera iPhone mic connect glitches)
@@ -227,7 +256,10 @@ final class CoreAudioBridge: ObservableObject {
                 }
                 self.inRing.write(ch, count: n)
             }
+            return noErr
         }
+        inEng.attach(sinkNode)
+        inEng.connect(inEng.inputNode, to: sinkNode, format: hwInFmt)
 
         // 2. Setup Output Source Node (48 kHz mono -> output device mixer handles stereo duplication + rate!)
         let srcFmt = targetFmt
@@ -280,10 +312,9 @@ final class CoreAudioBridge: ObservableObject {
                 }
                 diagObservers.append(tok)
             }
-            diagLine("start hwInFmt=\(hwInFmt) tapFramesAsked=\(tapFrames) outFmt=\(outEng.outputNode.outputFormat(forBus: 0))")
+            diagLine("start hwInFmt=\(hwInFmt) outFmt=\(outEng.outputNode.outputFormat(forBus: 0))")
         } catch {
             shouldRun = false
-            inEng.inputNode.removeTap(onBus: 0)
             inEng.stop()
             outEng.stop()
             errorMessage = "Audio engine start failed: \(error.localizedDescription)"
@@ -311,7 +342,6 @@ final class CoreAudioBridge: ObservableObject {
         meterTimer = nil
 
         if let inEng = inEngine {
-            inEng.inputNode.removeTap(onBus: 0)
             inEng.stop()
             inEngine = nil
         }
@@ -528,14 +558,15 @@ final class CoreAudioBridge: ObservableObject {
         var dT0 = Date().timeIntervalSince1970
         var dInMin = Int.max, dInMax = 0, dOutMin = Int.max, dOutMax = 0, dChunks = 0
         var dRtMax = 0.0, dRtSum = 0.0
+        var dDropIn = 0, dDropOut = 0
 
         while shouldRun {
             let nowT = Date().timeIntervalSince1970
             if nowT - dT0 >= 1.0 {
-                diagLine("in[\(dInMin == Int.max ? 0 : dInMin)..\(dInMax)] out[\(dOutMin == Int.max ? 0 : dOutMin)..\(dOutMax)] chunks=\(dChunks) rtAvgMs=\(String(format: "%.1f", dChunks > 0 ? dRtSum / Double(dChunks) : 0)) rtMaxMs=\(String(format: "%.1f", dRtMax)) zeroFill=\(diagZeroFill) underruns=\(diagUnderruns) tap=\(diagTapFrames) src=\(diagSrcFrames) cfg=\(diagCfgChanges)")
+                diagLine("in[\(dInMin == Int.max ? 0 : dInMin)..\(dInMax)] out[\(dOutMin == Int.max ? 0 : dOutMin)..\(dOutMax)] chunks=\(dChunks) rtAvgMs=\(String(format: "%.1f", dChunks > 0 ? dRtSum / Double(dChunks) : 0)) rtMaxMs=\(String(format: "%.1f", dRtMax)) zeroFill=\(diagZeroFill) underruns=\(diagUnderruns) tap=\(diagTapFrames) src=\(diagSrcFrames) cfg=\(diagCfgChanges) dropIn=\(dDropIn) dropOut=\(dDropOut)")
                 dT0 = nowT
                 dInMin = Int.max; dInMax = 0; dOutMin = Int.max; dOutMax = 0; dChunks = 0; dRtMax = 0; dRtSum = 0
-                diagZeroFill = 0; diagUnderruns = 0
+                diagZeroFill = 0; diagUnderruns = 0; dDropIn = 0; dDropOut = 0
             }
             let inAvail = inRing.available()
             if inAvail < chunkSamples {
@@ -543,6 +574,9 @@ final class CoreAudioBridge: ObservableObject {
                 continue
             }
             dInMin = min(dInMin, inAvail); dInMax = max(dInMax, inAvail)
+            if inAvail > inMaxSamples {
+                dDropIn += inRing.discard(inAvail - chunkSamples)
+            }
             let rt0 = Date().timeIntervalSince1970
             _ = inRing.read(into: &inChunk, count: chunkSamples)
 
@@ -578,8 +612,15 @@ final class CoreAudioBridge: ObservableObject {
                 }
             }
             let outBefore = outRing.available()
-            outChunk.withUnsafeBufferPointer { ptr in
-                outRing.write(ptr.baseAddress!, count: chunkSamples)
+            if outBefore > outMaxSamples {
+                dDropOut += outRing.discard(outBefore - outTargetSamples)
+            }
+            if outBefore > outSoftSamples && outBefore <= outMaxSamples && latestOutRMS < quietRMS {
+                dDropOut += chunkSamples
+            } else {
+                outChunk.withUnsafeBufferPointer { ptr in
+                    outRing.write(ptr.baseAddress!, count: chunkSamples)
+                }
             }
             let rt = (Date().timeIntervalSince1970 - rt0) * 1000
             dRtSum += rt; dRtMax = max(dRtMax, rt); dChunks += 1

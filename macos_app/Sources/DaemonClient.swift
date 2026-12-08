@@ -154,7 +154,7 @@ final class DaemonClient: ObservableObject {
         try? FileManager.default.removeItem(atPath: sockFile)
     }
 
-    func configure(preset: String, studioEQ: Bool, speechGate: Bool, gateGamma: Double, outputGain: Double, bypass: Bool, largeBlocks: Bool) {
+    func configure(preset: String, studioEQ: Bool, speechGate: Bool, gateGamma: Double, outputGain: Double, bypass: Bool, largeBlocks: Bool, keepGPUFast: Bool) {
         sendJSON([
             "cmd": "configure",
             "preset": preset,
@@ -164,6 +164,7 @@ final class DaemonClient: ObservableObject {
             "output_gain": outputGain,
             "bypass": bypass,
             "large_blocks": largeBlocks,
+            "keep_gpu_fast": keepGPUFast,
         ])
     }
 

@@ -87,6 +87,7 @@ struct ContentView: View {
 
     @AppStorage(kMenuBarModeKey) private var menuBarMode: Bool = false
     @AppStorage("largeBlocks") private var largeBlocks: Bool = false
+    @AppStorage("keepGPUFast") private var keepGPUFast: Bool = false
 
     @State private var isRunning: Bool = false
     @State private var engineReady: Bool = false
@@ -428,6 +429,18 @@ struct ContentView: View {
             .controlSize(.small)
             .onChange(of: largeBlocks) { pushConfig() }
             .help("The engine processes 40 ms of audio in one run, and not 20 ms. Use this when the audio breaks up.")
+            Toggle(isOn: $keepGPUFast) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Keep the graphics processor fast").font(Typo.strong)
+                    Text("Makes the engine about two times faster. Uses more power while the live mic is on.")
+                        .font(Typo.caption)
+                        .foregroundStyle(Palette.muted)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .onChange(of: keepGPUFast) { pushConfig() }
+            .help("macOS slows the graphics processor when the load comes in short bursts. A small extra load for 3 seconds in each 17 seconds prevents that.")
         }
     }
 
@@ -582,7 +595,8 @@ struct ContentView: View {
             gateGamma: gateGamma,
             outputGain: outputGain,
             bypass: bypass,
-            largeBlocks: largeBlocks
+            largeBlocks: largeBlocks,
+            keepGPUFast: keepGPUFast
         )
     }
 

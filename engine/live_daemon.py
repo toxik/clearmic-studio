@@ -24,6 +24,7 @@ import os
 import pathlib
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -115,6 +116,7 @@ class LiveBroadcastProcessor:
         self.preset_id = "studio_call"
         self.studio_eq = True
         self.large_blocks = False
+        self.keep_gpu_fast = False
         self.speech_gate_enabled = True
         self.bypass = False
         self.gate_gamma = 1.6
@@ -284,9 +286,12 @@ class LiveBroadcastProcessor:
         output_gain: float | None = None,
         bypass: bool | None = None,
         large_blocks: bool | None = None,
+        keep_gpu_fast: bool | None = None,
     ) -> None:
         with self.lock:
             need_reset = False
+            if keep_gpu_fast is not None:
+                self.keep_gpu_fast = bool(keep_gpu_fast)
             if large_blocks is not None and bool(large_blocks) != self.large_blocks:
                 self.large_blocks = bool(large_blocks)
                 need_reset = True
@@ -494,6 +499,7 @@ def main() -> None:
                     output_gain=msg.get("output_gain"),
                     bypass=msg.get("bypass"),
                     large_blocks=msg.get("large_blocks"),
+                    keep_gpu_fast=msg.get("keep_gpu_fast"),
                 )
                 emit({
                     "event": "configured",
@@ -534,12 +540,27 @@ def main() -> None:
             except OSError:
                 break
             conn.settimeout(0.25)
+            helper = None
+
+            def _sync_helper(want: bool):
+                # Runs the keep-awake helper only while audio flows and the option is on.
+                nonlocal helper
+                if want and (helper is None or helper.poll() is not None):
+                    helper = subprocess.Popen(
+                        [sys.executable, str(pathlib.Path(__file__).with_name("gpu_keepawake.py"))],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                elif not want and helper is not None:
+                    helper.terminate()
+                    helper = None
+
             # Always start each live session with clean streaming state
             with proc.lock:
                 proc._reset_streams()
             emit({"event": "audio_connected"})
             try:
                 while _drain_cmds():
+                    _sync_helper(proc.keep_gpu_fast)
                     try:
                         hdr = recv_exact(conn, 4)
                     except socket.timeout:
@@ -566,6 +587,7 @@ def main() -> None:
                 import traceback
                 emit({"event": "audio_error", "error": f"{exc}\n{traceback.format_exc()}"})
             finally:
+                _sync_helper(False)
                 try:
                     conn.close()
                 except OSError:

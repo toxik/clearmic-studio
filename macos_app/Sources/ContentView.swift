@@ -409,8 +409,10 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: Space.s2) {
             SectionLabel("Mode")
 
+            // Three tiles in a row, so that the titles do not break in the middle of a word.
+            ForEach(Array(stride(from: 0, to: kPresets.count, by: 3)), id: \.self) { rowStart in
             HStack(alignment: .top, spacing: Space.s2) {
-                ForEach(kPresets) { opt in
+                ForEach(kPresets[rowStart..<min(rowStart + 3, kPresets.count)]) { opt in
                     let active = (preset == opt.id)
                     Button(action: {
                         preset = opt.id
@@ -442,6 +444,7 @@ struct ContentView: View {
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

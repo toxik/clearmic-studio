@@ -123,6 +123,11 @@ DIRECT_RESAMPLE = os.environ.get("CLEARMIC_DIRECT_RESAMPLE", "0") == "1"
 ALIGN_INWORLD = os.environ.get("CLEARMIC_ALIGN_INWORLD", "0") == "1"
 
 
+# Bits for each value in the quantized cache of the Inworld model. 4 bits decrease the
+# time for each block by about 0.7 ms and change the output (about 60 dB agreement).
+INWORLD_KV_BITS = int(os.environ.get("CLEARMIC_KV_BITS", "8"))
+
+
 class _DirectResampler:
     """Changes the rate between 48 kHz and 16 kHz with soxr on a moving window.
 
@@ -176,10 +181,10 @@ class LiveBroadcastProcessor:
 
         emit({"event": "loading", "message": "Loading Inworld 48 kHz MLX (la=2 & la=0)..."})
         self.inw_la2 = inworld_mlx.MLXVoiceIsolator(
-            precision="hybrid", lookahead_frames=2, block_frames=2, cache_frames=576, kv_bits=8
+            precision="hybrid", lookahead_frames=2, block_frames=2, cache_frames=576, kv_bits=INWORLD_KV_BITS
         )
         self.inw_la0 = inworld_mlx.MLXVoiceIsolator(
-            precision="hybrid", lookahead_frames=0, block_frames=2, cache_frames=576, kv_bits=8
+            precision="hybrid", lookahead_frames=0, block_frames=2, cache_frames=576, kv_bits=INWORLD_KV_BITS
         )
 
         emit({"event": "loading", "message": "Loading VoxLock Metal INT8 LSTM..."})

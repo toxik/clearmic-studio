@@ -77,6 +77,10 @@ struct ContentView: View {
     }
 
     @State private var selectedInputID: AudioDeviceID = 0
+    // The microphone that the user selected last. The name is a second key, because the
+    // UID of a USB microphone changes with the port.
+    @AppStorage("inputUID") private var savedInputUID: String = ""
+    @AppStorage("inputName") private var savedInputName: String = ""
     @State private var selectedOutputID: AudioDeviceID = 0
     @AppStorage("preset") private var preset: String = "studio_call"
     @State private var studioEQ: Bool = true
@@ -264,7 +268,16 @@ struct ContentView: View {
                         items: devices.inputDevices.map {
                             DeviceMenu.Item(id: $0.id, title: "\($0.name) · \(String(format: "%g", $0.sampleRate / 1000)) kHz")
                         },
-                        selection: $selectedInputID
+                        selection: Binding(
+                            get: { selectedInputID },
+                            set: { id in
+                                selectedInputID = id
+                                if let dev = devices.inputDevices.first(where: { $0.id == id }) {
+                                    savedInputUID = dev.uid
+                                    savedInputName = dev.name
+                                }
+                            }
+                        )
                     )
                     .disabled(isRunning)
                 }
@@ -555,7 +568,14 @@ struct ContentView: View {
     // MARK: - Actions
 
     private func selectDefaultDevices() {
-        if selectedInputID == 0 || !devices.inputDevices.contains(where: { $0.id == selectedInputID }) {
+        let savedInput = devices.inputDevices.first(where: { $0.uid == savedInputUID })
+            ?? devices.inputDevices.first(where: { !savedInputName.isEmpty && $0.name == savedInputName })
+        if let saved = savedInput, saved.id != selectedInputID, !isRunning {
+            selectedInputID = saved.id
+        } else if savedInput == nil, !savedInputName.isEmpty,
+                  devices.inputDevices.contains(where: { $0.id == selectedInputID }) {
+            // The saved microphone is not connected. Keep the current selection.
+        } else if selectedInputID == 0 || !devices.inputDevices.contains(where: { $0.id == selectedInputID }) {
             if let defIn = devices.defaultInputDeviceID(), devices.inputDevices.contains(where: { $0.id == defIn }) {
                 selectedInputID = defIn
             } else if let first = devices.inputDevices.first {

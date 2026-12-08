@@ -28,6 +28,8 @@ struct SetupSheet: View {
         AudioDropSheetWrapper(controller: sheetDrop) {
             sheetContent
         }
+        .frame(width: 560)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             sheetDrop.onDropStarted = {
                 installer.isImportingVoice = true

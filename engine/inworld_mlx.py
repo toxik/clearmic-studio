@@ -90,8 +90,13 @@ def _resolve_checkpoint(checkpoint: str = "voice-isolator-v1-realtime") -> str:
     matches = sorted(glob.glob(hf_glob))
     if matches:
         return matches[-1]
-    from inworld.voice_isolation import registry
-    return str(registry.resolve(checkpoint, "streaming"))
+    try:
+        from inworld.voice_isolation import registry
+        return str(registry.resolve(checkpoint, "streaming"))
+    except ImportError:
+        # The inworld package is not a dependency. Download the weights from HuggingFace.
+        from huggingface_hub import hf_hub_download
+        return hf_hub_download("inworld/voice-isolator", fname)
 
 # Load native Apple Silicon Accelerate vDSP + ARM64 NEON DSP library if compiled
 _NATIVE_DSP = None

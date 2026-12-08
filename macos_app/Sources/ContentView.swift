@@ -78,6 +78,8 @@ struct ContentView: View {
     @State private var gateGamma: Double = 1.6
     @State private var outputGain: Double = 1.0
 
+    @AppStorage(kMenuBarModeKey) private var menuBarMode: Bool = false
+
     @State private var isRunning: Bool = false
     @State private var engineReady: Bool = false
     @State private var hasSocket: Bool = false
@@ -111,6 +113,7 @@ struct ContentView: View {
                 onRecord: startEnroll,
                 onChooseFile: chooseVoiceFile
             )
+            appSection
         }
         .padding(.horizontal, Space.s5)
         .padding(.top, Space.s2)
@@ -169,6 +172,10 @@ struct ContentView: View {
         .onChange(of: devices.inputDevices) { selectDefaultDevices() }
         .onChange(of: devices.outputDevices) { selectDefaultDevices() }
         .onReceive(bridge.$isRunning) { isRunning = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: .clearMicToggleLive)) { _ in
+            let canStart = engineReady && hasSocket && selectedInputID != 0 && selectedOutputID != 0
+            if bridge.isRunning || canStart { toggleLive() }
+        }
         .onReceive(daemon.$isReady) { engineReady = $0 }
         .onReceive(daemon.$socketPath) { hasSocket = ($0 != nil) }
         .onReceive(bridge.$errorMessage.combineLatest(daemon.$lastError)) { errorText = $0 ?? $1 }
@@ -387,6 +394,25 @@ struct ContentView: View {
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: - App
+
+    private var appSection: some View {
+        VStack(alignment: .leading, spacing: Space.s3) {
+            SectionLabel("App")
+            Toggle(isOn: $menuBarMode) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Keep in menu bar").font(Typo.strong)
+                    Text("Stays live after the window closes.")
+                        .font(Typo.caption)
+                        .foregroundStyle(Palette.muted)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .help("Shows a menu bar item, hides the Dock icon, and keeps the app open when you close the window.")
         }
     }
 

@@ -129,6 +129,12 @@ def recv_exact(conn: socket.socket, n: int) -> bytes | None:
 # is off until a person has listened. Set CLEARMIC_DIRECT_RESAMPLE=1 to use it.
 DIRECT_RESAMPLE = os.environ.get("CLEARMIC_DIRECT_RESAMPLE", "1") == "1"
 
+# In the serial layout the voice lock gets the output of the noise model, so the
+# delays of the two models add. In the parallel layout both models get the mic
+# audio, and the engine delay is the larger of the two delays. The voice lock then
+# hears the noise of the mic, so its output is not equal. Set CLEARMIC_PARALLEL=1 to use it.
+PARALLEL = os.environ.get("CLEARMIC_PARALLEL", "0") == "1"
+
 
 # Off until a person has listened: the model sees the audio on another frame grid,
 # so its output is not equal. Set CLEARMIC_ALIGN_INWORLD=1 to use it.
@@ -359,6 +365,12 @@ class LiveBroadcastProcessor:
         self._dsp_objs = [self.bq_lp_t, self.bq_bp_t, self.bq_bp_a, self.bq_hp_a, self.bq_master, self.gh]
 
         self.clean48_fifo = np.zeros(0, dtype=np.float32)
+        # Parallel layout: the two paths must agree in time, sample for sample. The stream of
+        # DeepFilterNet3 gives its audio 480 samples late in its own output. The voice lock
+        # path and the Inworld stream do not. So the voice lock path gets 480 samples of
+        # silence at the start when DeepFilterNet3 is the noise model.
+        lead = 480 if (PARALLEL and cfg.get("denoiser") == "dfn3") else 0
+        self.target48_fifo = np.zeros(lead, dtype=np.float32)
         self.out_fifo = np.zeros(0, dtype=np.float32)
         self.in_agc_env = 0.08  # gentle causal input leveler for quiet mics
         self.comp_env = 0.08    # gentle causal broadcast compressor/limiter
@@ -402,6 +414,25 @@ class LiveBroadcastProcessor:
                 self.bypass = bool(bypass)
             if need_reset:
                 self._reset_streams()
+
+    def _mix_bands(self, y48_t: np.ndarray, y48_a: np.ndarray) -> None:
+        """Mixes the voice lock output (low band) with the noise model output (high band)."""
+        n = len(y48_t)
+        low_t = self.bq_lp_t.process(y48_t)
+        mid_t = self.bq_bp_t.process(y48_t)
+        mid_a = self.bq_bp_a.process(y48_a)
+        high_a = self.bq_hp_a.process(y48_a)
+        mixed = np.empty(n, dtype=np.float32)
+        ll._DSP.gated_highs_process(
+            self.gh,
+            mid_t.ctypes.data,
+            mid_a.ctypes.data,
+            high_a.ctypes.data,
+            mixed.ctypes.data,
+            n,
+        )
+        out_seg = self.bq_master.process(low_t + (mixed - mid_t))
+        self.out_fifo = np.concatenate([self.out_fifo, out_seg])
 
     def process_chunk(self, x_in: np.ndarray) -> tuple[np.ndarray, dict]:
         """Processes one 48 kHz mono chunk (e.g. 960 samples = 20 ms) and returns same-length output."""
@@ -452,7 +483,7 @@ class LiveBroadcastProcessor:
                             self.vad_gate.feed_16k(y16_vad)
                     out_seg = self.bq_master.process(y48)
                     self.out_fifo = np.concatenate([self.out_fifo, out_seg])
-                else:
+                elif not PARALLEL:
                     self.clean48_fifo = np.concatenate([self.clean48_fifo, y48])
                     y16_in = self.down_rs.resample_chunk(y48, last=False)
                     if len(y16_in):
@@ -469,22 +500,25 @@ class LiveBroadcastProcessor:
                                 else:
                                     y48_a = self.clean48_fifo[:n]
                                     self.clean48_fifo = self.clean48_fifo[n:]
+                                self._mix_bands(y48_t, y48_a)
 
-                                low_t = self.bq_lp_t.process(y48_t)
-                                mid_t = self.bq_bp_t.process(y48_t)
-                                mid_a = self.bq_bp_a.process(y48_a)
-                                high_a = self.bq_hp_a.process(y48_a)
-                                mixed = np.empty(n, dtype=np.float32)
-                                ll._DSP.gated_highs_process(
-                                    self.gh,
-                                    mid_t.ctypes.data,
-                                    mid_a.ctypes.data,
-                                    high_a.ctypes.data,
-                                    mixed.ctypes.data,
-                                    n,
-                                )
-                                out_seg = self.bq_master.process(low_t + (mixed - mid_t))
-                                self.out_fifo = np.concatenate([self.out_fifo, out_seg])
+            if self.use_voxlock and PARALLEL:
+                # The voice lock gets the mic audio, not the output of the noise model.
+                if len(y48):
+                    self.clean48_fifo = np.concatenate([self.clean48_fifo, y48])
+                y16_in = self.down_rs.resample_chunk(x_scaled, last=False)
+                if len(y16_in):
+                    y16_out = self.vl_stream.push(y16_in)
+                    if len(y16_out):
+                        if self.speech_gate_enabled and self.vad_gate is not None:
+                            self.vad_gate.feed_16k(y16_out)
+                        y48_t = self.up_rs.resample_chunk(y16_out, last=False)
+                        self.target48_fifo = np.concatenate([self.target48_fifo, y48_t])
+                n = min(len(self.clean48_fifo), len(self.target48_fifo))
+                if n > 0:
+                    y48_t, self.target48_fifo = self.target48_fifo[:n], self.target48_fifo[n:]
+                    y48_a, self.clean48_fifo = self.clean48_fifo[:n], self.clean48_fifo[n:]
+                    self._mix_bands(np.ascontiguousarray(y48_t), np.ascontiguousarray(y48_a))
 
             # Emit exact `n_req` samples (pad leading startup latency with zeros)
             if len(self.out_fifo) >= n_req:

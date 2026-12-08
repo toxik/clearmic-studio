@@ -92,7 +92,45 @@ final class CoreAudioBridge: ObservableObject {
     private let outRing = FloatRingBuffer(capacity: 48000)
 
     private var sockThread: Thread?
-    private var shouldRun: Bool = false
+    // Each start gets a new run number. A socket worker stops when its number is not current,
+    // so an old worker cannot continue after a fast stop and start.
+    private let runLock = OSAllocatedUnfairLock()
+    private var runGen: Int = 0
+    private var sockFD: Int32 = -1
+    private var restartPending: Bool = false
+    private var lastStart: (input: AudioDeviceID, output: AudioDeviceID, socket: String)?
+
+    private func runActive(_ gen: Int) -> Bool {
+        runLock.withLock { runGen == gen }
+    }
+
+    /// Makes the current socket worker stop, and unblocks it if it waits for the engine.
+    private func endRun() {
+        runLock.withLock {
+            runGen += 1
+            if sockFD >= 0 { Darwin.shutdown(sockFD, SHUT_RDWR) }
+            sockFD = -1
+        }
+    }
+
+    /// Starts the audio engines again after macOS changed the device configuration,
+    /// for example when a different app changes the sample rate of the microphone.
+    private func handleConfigChange(engine: AVAudioEngine, name: String, startFormat: AVAudioFormat?) {
+        diagCfgChanges += 1
+        let fmtNow = (name == "in") ? engine.inputNode.inputFormat(forBus: 0) : nil
+        let changed = !engine.isRunning || (startFormat != nil && fmtNow != startFormat)
+        diagLine("config change on \(name) engine, running=\(engine.isRunning), restart=\(changed)")
+        // macOS also sends this notification right after a normal start. Ignore that one.
+        guard changed, isRunning, !restartPending, let last = lastStart else { return }
+        restartPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self else { return }
+            self.restartPending = false
+            guard self.isRunning else { return }
+            self.stop()
+            self.startEngines(inputDeviceID: last.input, outputDeviceID: last.output, socketPath: last.socket)
+        }
+    }
     private let chunkSamples = 960 // 20 ms @ 48 kHz
 
     // Limits for the audio that waits in the rings. Without them, each engine stall adds
@@ -288,9 +326,13 @@ final class CoreAudioBridge: ObservableObject {
         outEng.connect(srcNode, to: outEng.mainMixerNode, format: srcFmt)
 
         // Start Socket I/O thread before starting audio engines
-        shouldRun = true
+        lastStart = (inputDeviceID, outputDeviceID, socketPath)
+        let gen = runLock.withLock { () -> Int in
+            runGen += 1
+            return runGen
+        }
         let th = Thread { [weak self] in
-            self?.socketWorker(socketPath: socketPath)
+            self?.socketWorker(socketPath: socketPath, gen: gen)
         }
         th.qualityOfService = .userInteractive
         self.sockThread = th
@@ -305,16 +347,15 @@ final class CoreAudioBridge: ObservableObject {
             startMeterTimer()
             for (name, eng) in [("in", inEng), ("out", outEng)] {
                 let tok = NotificationCenter.default.addObserver(
-                    forName: .AVAudioEngineConfigurationChange, object: eng, queue: nil
+                    forName: .AVAudioEngineConfigurationChange, object: eng, queue: .main
                 ) { [weak self] _ in
-                    self?.diagCfgChanges += 1
-                    self?.diagLine("config change on \(name) engine, running=\(eng.isRunning), inFmt=\(inEng.inputNode.inputFormat(forBus: 0))")
+                    self?.handleConfigChange(engine: eng, name: name, startFormat: name == "in" ? hwInFmt : nil)
                 }
                 diagObservers.append(tok)
             }
             diagLine("start hwInFmt=\(hwInFmt) outFmt=\(outEng.outputNode.outputFormat(forBus: 0))")
         } catch {
-            shouldRun = false
+            endRun()
             inEng.stop()
             outEng.stop()
             errorMessage = "Audio engine start failed: \(error.localizedDescription)"
@@ -335,7 +376,7 @@ final class CoreAudioBridge: ObservableObject {
     }
 
     func stop() {
-        shouldRun = false
+        endRun()
         for tok in diagObservers { NotificationCenter.default.removeObserver(tok) }
         diagObservers = []
         meterTimer?.invalidate()
@@ -515,10 +556,19 @@ final class CoreAudioBridge: ObservableObject {
     }
 
     // MARK: - Unix Domain Socket Worker (Exact 960-sample = 20ms lock-step PCM exchange)
-    private func socketWorker(socketPath: String) {
+    private func socketWorker(socketPath: String, gen: Int) {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
-        defer { Darwin.close(fd) }
+        let registered = runLock.withLock { () -> Bool in
+            guard runGen == gen else { return false }
+            sockFD = fd
+            return true
+        }
+        defer {
+            runLock.withLock { if sockFD == fd { sockFD = -1 } }
+            Darwin.close(fd)
+        }
+        guard registered else { return }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -533,7 +583,7 @@ final class CoreAudioBridge: ObservableObject {
         // Wait briefly for daemon socket to be ready
         var connected = false
         for _ in 0..<25 {
-            if !shouldRun { return }
+            if !runActive(gen) { return }
             let res = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                     Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -560,7 +610,7 @@ final class CoreAudioBridge: ObservableObject {
         var dRtMax = 0.0, dRtSum = 0.0
         var dDropIn = 0, dDropOut = 0
 
-        while shouldRun {
+        while runActive(gen) {
             let nowT = Date().timeIntervalSince1970
             if nowT - dT0 >= 1.0 {
                 diagLine("in[\(dInMin == Int.max ? 0 : dInMin)..\(dInMax)] out[\(dOutMin == Int.max ? 0 : dOutMin)..\(dOutMax)] chunks=\(dChunks) rtAvgMs=\(String(format: "%.1f", dChunks > 0 ? dRtSum / Double(dChunks) : 0)) rtMaxMs=\(String(format: "%.1f", dRtMax)) zeroFill=\(diagZeroFill) underruns=\(diagUnderruns) tap=\(diagTapFrames) src=\(diagSrcFrames) cfg=\(diagCfgChanges) dropIn=\(dDropIn) dropOut=\(dDropOut)")

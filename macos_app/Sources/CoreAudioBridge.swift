@@ -706,6 +706,8 @@ final class CoreAudioBridge: ObservableObject {
         var feedDraining = false
         var feedFails = 0
 
+        var idlePolls = 0
+        var gotInput = false
         while runActive(gen) {
             let nowT = Date().timeIntervalSince1970
             if nowT - dT0 >= 1.0 {
@@ -716,9 +718,24 @@ final class CoreAudioBridge: ObservableObject {
             }
             let inAvail = inRing.available()
             if inAvail < chunkSamples {
+                // macOS can stop the microphone input without a notification, for example when
+                // the headphones go away. After 1.5 seconds without input: stop, and tell the user.
+                // This check starts after the first audio, because some microphones start slowly.
+                idlePolls += 1
+                if gotInput && idlePolls >= 750 {
+                    diagLine("no input for 1.5 s, stopping")
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self, self.runActive(gen) else { return }
+                        self.stop()
+                        self.errorMessage = "The microphone stopped sending audio, so the live mic stopped. Start the live mic again."
+                    }
+                    break
+                }
                 usleep(2000) // 2 ms poll wait
                 continue
             }
+            idlePolls = 0
+            gotInput = true
             dInMin = min(dInMin, inAvail); dInMax = max(dInMax, inAvail)
             if inAvail > inMaxSamples {
                 dDropIn += inRing.discard(inAvail - chunkSamples)

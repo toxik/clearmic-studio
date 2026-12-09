@@ -36,10 +36,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // the full content three times for each meter update.
         hosting.sizingOptions = [.minSize]
         let dropHost = AudioDropHostView(childView: hosting, controller: dropController)
-        // The window never opens taller than the visible area of the screen. The content
-        // scrolls, and the user can make the window shorter (see the ScrollView in ContentView).
+        // The window opens as tall as the content, but never taller than the visible area of the
+        // screen. The content scrolls, and the user can make the window shorter (see the ScrollView in ContentView).
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 660
-        let initialHeight = min(660, max(visible - 40, 300))
+        // 1080 points is about the height of all the content. A measurement of a ScrollView is not
+        // reliable, so the app uses this constant. The 60 points leave room for the title bar.
+        let initialHeight = min(1080, max(visible - 60, 300))
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: initialHeight),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],

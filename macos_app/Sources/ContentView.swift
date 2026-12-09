@@ -111,7 +111,7 @@ struct ContentView: View {
     @AppStorage("largeBlocks") private var largeBlocks: Bool = false
     @AppStorage("keepGPUFast") private var keepGPUFast: Bool = false
     @AppStorage("parallelModels") private var parallelModels: Bool = false
-    @AppStorage("autoLiveMic") private var autoLiveMic: Bool = false
+    @AppStorage("autoLiveMic") private var autoLiveMic: Bool = true
     @StateObject private var autoLive: AutoLiveMicController
     @AppStorage(CoreAudioBridge.spareMaxKey) private var spareMaxMs: Int = CoreAudioBridge.spareMaxDefaultMs
 

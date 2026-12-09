@@ -67,15 +67,35 @@ pkgbuild \
   --identifier "$PKG_ID_INSTALL" \
   --version "$APP_VERSION" \
   --scripts "$SCRIPT_DIR/Installer/install" \
-  "$RESOURCES/ClearMic-Install.pkg" \
+  "$PKG_WORK/ClearMic-Install-component.pkg" \
   || { echo "[build] ERROR: pkgbuild failed for ClearMic-Install.pkg" >&2; exit 1; }
 pkgbuild \
   --nopayload \
   --identifier "$PKG_ID_UNINSTALL" \
   --version "$APP_VERSION" \
   --scripts "$SCRIPT_DIR/Installer/uninstall" \
-  "$RESOURCES/ClearMic-Uninstall.pkg" \
+  "$PKG_WORK/ClearMic-Uninstall-component.pkg" \
   || { echo "[build] ERROR: pkgbuild failed for ClearMic-Uninstall.pkg" >&2; exit 1; }
+
+# Wrap each component package in a product archive. The archive adds a clear title,
+# a welcome text, and no destination or customize steps.
+for KIND in Install Uninstall; do
+    LOWER="$(echo "$KIND" | tr 'A-Z' 'a-z')"
+    case "$KIND" in
+        Install) ID="$PKG_ID_INSTALL" ;;
+        Uninstall) ID="$PKG_ID_UNINSTALL" ;;
+    esac
+    sed -e "s|@PKG_ID@|$ID|g" -e "s|@VERSION@|$APP_VERSION|g" \
+        "$SCRIPT_DIR/Installer/distribution-$LOWER.xml" > "$PKG_WORK/distribution-$LOWER.xml" \
+        || { echo "[build] ERROR: cannot write distribution file ($KIND)" >&2; exit 1; }
+    productbuild \
+      --distribution "$PKG_WORK/distribution-$LOWER.xml" \
+      --resources "$SCRIPT_DIR/Installer/resources-$LOWER" \
+      --package-path "$PKG_WORK" \
+      --version "$APP_VERSION" \
+      "$RESOURCES/ClearMic-$KIND.pkg" \
+      || { echo "[build] ERROR: productbuild failed for ClearMic-$KIND.pkg" >&2; exit 1; }
+done
 
 echo "[build] 2/5 Compiling native SwiftUI + CoreAudio ClearMic Studio binary..."
 swiftc \

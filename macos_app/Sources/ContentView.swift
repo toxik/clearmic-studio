@@ -378,6 +378,21 @@ struct ContentView: View {
                 Text("Signed CoreAudio driver bundled with this app. The macOS Installer opens and asks for Touch ID or your password.")
                     .font(Typo.caption)
                     .foregroundStyle(Palette.muted)
+                if !installer.isInstalling {
+                    Button("Use the password prompt") {
+                        installer.installBundledDriver(usePasswordPrompt: true) { ok in
+                            if ok {
+                                devices.refresh()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                    devices.refresh()
+                                    selectDefaultDevices()
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(LinkButtonStyle())
+                    .help("Install with the macOS password prompt instead of the Installer.")
+                }
             }
         } action: {
             if installer.isInstalling {
@@ -392,32 +407,19 @@ struct ContentView: View {
                 }
                 .frame(height: 32)
             } else {
-                HStack(spacing: Space.s3) {
-                    Button("Install virtual mic") {
-                        installer.installBundledDriver { ok in
-                            if ok {
+                Button("Install virtual mic") {
+                    installer.installBundledDriver { ok in
+                        if ok {
+                            devices.refresh()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                                 devices.refresh()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                    devices.refresh()
-                                    selectDefaultDevices()
-                                }
+                                selectDefaultDevices()
                             }
                         }
                     }
-                    .buttonStyle(ActionButtonStyle(.secondary))
-                    Button("Use the password prompt") {
-                        installer.installBundledDriver(usePasswordPrompt: true) { ok in
-                            if ok {
-                                devices.refresh()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                    devices.refresh()
-                                    selectDefaultDevices()
-                                }
-                            }
-                        }
-                    }
-                    .buttonStyle(LinkButtonStyle())
                 }
+                .buttonStyle(ActionButtonStyle(.secondary))
+                .fixedSize()
             }
         }
     }

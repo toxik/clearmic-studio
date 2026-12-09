@@ -22,6 +22,37 @@ struct SetupSheet: View {
     private var micGranted: Bool { installer.micAuthStatus == .authorized }
     private var micDenied: Bool { installer.micAuthStatus == .denied || installer.micAuthStatus == .restricted }
     private var driverReady: Bool { devices.hasClearMicDriver || devices.hasVirtualMic }
+    /// Small secondary line under the description. It offers the old password prompt.
+    private var passwordPromptLink: AnyView? {
+        if installer.isInstalling { return nil }
+        if driverReady {
+            guard installer.isDriverFileInstalled else { return nil }
+            return AnyView(
+                Button("Uninstall with the password prompt") {
+                    installer.uninstallDriver(usePasswordPrompt: true) { _ in
+                        devices.refresh()
+                    }
+                }
+                .buttonStyle(LinkButtonStyle())
+                .help("Remove the driver with the macOS password prompt instead of the Installer.")
+            )
+        }
+        return AnyView(
+            Button("Use the password prompt") {
+                installer.installBundledDriver(usePasswordPrompt: true) { ok in
+                    if ok {
+                        devices.refresh()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                            devices.refresh()
+                        }
+                    }
+                }
+            }
+            .buttonStyle(LinkButtonStyle())
+            .help("Install with the macOS password prompt instead of the Installer.")
+        )
+    }
+
     private var coreReady: Bool { micGranted && driverReady }
 
     var body: some View {
@@ -92,7 +123,8 @@ struct SetupSheet: View {
                 subtitle: driverReady
                     ? "Installed and active in CoreAudio. Pick it as your microphone in calls."
                     : "Installs the signed ClearMic.driver into CoreAudio. The macOS Installer opens and asks for Touch ID or your password.",
-                done: driverReady
+                done: driverReady,
+                detail: passwordPromptLink
             ) {
                 if installer.isInstalling {
                     HStack(spacing: Space.s3) {
@@ -116,41 +148,20 @@ struct SetupSheet: View {
                                 }
                             }
                             .buttonStyle(LinkButtonStyle())
-                            Button("Use the password prompt") {
-                                installer.uninstallDriver(usePasswordPrompt: true) { _ in
-                                    devices.refresh()
-                                }
-                            }
-                            .buttonStyle(LinkButtonStyle())
-                            .help("Remove the driver with the macOS password prompt instead of the Installer.")
                         }
                     }
                 } else {
-                    HStack(spacing: Space.s3) {
-                        Button("Install virtual mic") {
-                            installer.installBundledDriver { ok in
-                                if ok {
+                    Button("Install virtual mic") {
+                        installer.installBundledDriver { ok in
+                            if ok {
+                                devices.refresh()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                                     devices.refresh()
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                        devices.refresh()
-                                    }
                                 }
                             }
                         }
-                        .buttonStyle(ActionButtonStyle(micGranted ? .primary : .secondary))
-                        Button("Use the password prompt") {
-                            installer.installBundledDriver(usePasswordPrompt: true) { ok in
-                                if ok {
-                                    devices.refresh()
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                        devices.refresh()
-                                    }
-                                }
-                            }
-                        }
-                        .buttonStyle(LinkButtonStyle())
-                        .help("Install with the macOS password prompt instead of the Installer.")
                     }
+                    .buttonStyle(ActionButtonStyle(micGranted ? .primary : .secondary))
                 }
             }
 
@@ -229,6 +240,7 @@ struct SetupSheet: View {
         title: String,
         subtitle: String,
         done: Bool,
+        detail: AnyView? = nil,
         @ViewBuilder action: () -> Action
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: Radius.tile, style: .continuous)
@@ -255,10 +267,12 @@ struct SetupSheet: View {
                     .font(Typo.caption)
                     .foregroundStyle(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
+                if let detail = detail { detail }
             }
 
             Spacer(minLength: Space.s3)
             action()
+                .fixedSize()
         }
         .padding(Space.s3)
         .background(shape.fill(Palette.surface))

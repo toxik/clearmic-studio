@@ -375,30 +375,49 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Install the ClearMic virtual microphone to use it in Zoom and Google Meet.")
                     .font(Typo.strong)
-                Text("Signed CoreAudio driver bundled with this app. macOS will ask for your password once.")
+                Text("Signed CoreAudio driver bundled with this app. The macOS Installer opens and asks for Touch ID or your password.")
                     .font(Typo.caption)
                     .foregroundStyle(Palette.muted)
             }
         } action: {
             if installer.isInstalling {
-                HStack(spacing: Space.s2) {
+                HStack(spacing: Space.s3) {
                     ProgressView().controlSize(.small)
-                    Text("Installing").font(Typo.strong)
+                    Text(installer.isWaitingForInstaller ? "Waiting for Installer" : "Installing")
+                        .font(Typo.strong)
+                    if installer.isWaitingForInstaller {
+                        Button("Cancel") { installer.cancelWaitingForInstaller() }
+                            .buttonStyle(LinkButtonStyle())
+                    }
                 }
                 .frame(height: 32)
             } else {
-                Button("Install virtual mic") {
-                    installer.installBundledDriver { ok in
-                        if ok {
-                            devices.refresh()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                HStack(spacing: Space.s3) {
+                    Button("Install virtual mic") {
+                        installer.installBundledDriver { ok in
+                            if ok {
                                 devices.refresh()
-                                selectDefaultDevices()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                    devices.refresh()
+                                    selectDefaultDevices()
+                                }
                             }
                         }
                     }
+                    .buttonStyle(ActionButtonStyle(.secondary))
+                    Button("Use the password prompt") {
+                        installer.installBundledDriver(usePasswordPrompt: true) { ok in
+                            if ok {
+                                devices.refresh()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                    devices.refresh()
+                                    selectDefaultDevices()
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(LinkButtonStyle())
                 }
-                .buttonStyle(ActionButtonStyle(.secondary))
             }
         }
     }

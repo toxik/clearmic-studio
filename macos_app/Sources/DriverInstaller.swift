@@ -2,17 +2,30 @@ import AppKit
 import AVFoundation
 import Foundation
 
-/// Installs/uninstalls the bundled, Developer-ID-signed ClearMic.driver into
-/// /Library/Audio/Plug-Ins/HAL/ via macOS's native Touch ID / Admin Password sheet,
-/// converts dropped Voice Memos (.m4a/.wav/.mp3/.flac) via macOS afconvert, and
-/// opens System Settings panes directly.
+/// Installs and uninstalls the bundled ClearMic.driver in /Library/Audio/Plug-Ins/HAL/.
+/// The app opens a package from its Resources folder with the macOS Installer app.
+/// The Installer prompt accepts Touch ID or the admin password.
+/// If the package is missing, or the user asks for it, the app uses the old
+/// AppleScript password prompt instead.
+/// The class also converts dropped Voice Memos (.m4a/.wav/.mp3/.flac) with the macOS
+/// afconvert tool and opens System Settings panes.
 final class DriverInstaller: ObservableObject {
     @Published var isInstalling: Bool = false
     @Published var isImportingVoice: Bool = false
     @Published var installError: String? = nil
     @Published var micAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
 
+    /// True while the app waits for the macOS Installer to finish.
+    @Published var isWaitingForInstaller: Bool = false
+
     private let halDir = "/Library/Audio/Plug-Ins/HAL"
+    private let installPkgName = "ClearMic-Install.pkg"
+    private let uninstallPkgName = "ClearMic-Uninstall.pkg"
+    private let installerAppURL = URL(fileURLWithPath: "/System/Library/CoreServices/Installer.app")
+    private let installerWaitTimeout: TimeInterval = 600
+    private let installerPollInterval: TimeInterval = 1
+    /// Number of the current wait. A new number stops an older wait.
+    private var waitToken = 0
     private let installedPath = "/Library/Audio/Plug-Ins/HAL/ClearMic.driver"
 
     var isDriverFileInstalled: Bool {
@@ -44,10 +57,50 @@ final class DriverInstaller: ObservableObject {
         }
     }
 
-    func installBundledDriver(completion: @escaping (Bool) -> Void) {
+    private func bundledPackageURL(_ name: String) -> URL? {
+        guard let res = Bundle.main.resourceURL else { return nil }
+        let url = res.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Reads the version of a driver bundle: "short version (build)".
+    private func driverVersion(at bundlePath: String) -> String? {
+        let plist = bundlePath + "/Contents/Info.plist"
+        guard let dict = NSDictionary(contentsOfFile: plist) else { return nil }
+        let short = dict["CFBundleShortVersionString"] as? String ?? ""
+        let build = dict["CFBundleVersion"] as? String ?? ""
+        return "\(short) (\(build))"
+    }
+
+    var installedDriverVersion: String? { driverVersion(at: installedPath) }
+
+    var bundledDriverVersion: String? {
+        bundledDriverPath.flatMap { driverVersion(at: $0) }
+    }
+
+    /// Identity of the installed driver folder. It changes when the Installer replaces the driver.
+    private func installedFingerprint() -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: installedPath) else { return nil }
+        let node = (attrs[.systemFileNumber] as? NSNumber)?.stringValue ?? ""
+        let date = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(node)/\(date)"
+    }
+
+    /// Installs the driver. Uses the macOS Installer unless `usePasswordPrompt` is true
+    /// or the package is missing. Then it uses the AppleScript password prompt.
+    func installBundledDriver(usePasswordPrompt: Bool = false, completion: @escaping (Bool) -> Void) {
         guard let src = bundledDriverPath else {
             installError = "Bundled ClearMic.driver was not found inside the app."
             completion(false)
+            return
+        }
+        if !usePasswordPrompt, let pkg = bundledPackageURL(installPkgName) {
+            let expected = bundledDriverVersion
+            let before = installedFingerprint()
+            runInstallerPackage(pkg, completion: completion) { [weak self] in
+                guard let self = self, FileManager.default.fileExists(atPath: self.installedPath) else { return false }
+                return self.installedDriverVersion == expected && self.installedFingerprint() != before
+            }
             return
         }
         let escapedSrc = src.replacingOccurrences(of: "'", with: "'\\''")
@@ -62,12 +115,102 @@ final class DriverInstaller: ObservableObject {
         runAdminScript(shellCmd, waitSeconds: 1.5, completion: completion)
     }
 
-    func uninstallDriver(completion: @escaping (Bool) -> Void) {
+    /// Removes the driver. Uses the macOS Installer unless `usePasswordPrompt` is true
+    /// or the package is missing. Then it uses the AppleScript password prompt.
+    func uninstallDriver(usePasswordPrompt: Bool = false, completion: @escaping (Bool) -> Void) {
+        if !usePasswordPrompt, let pkg = bundledPackageURL(uninstallPkgName) {
+            runInstallerPackage(pkg, completion: completion) { [weak self] in
+                guard let self = self else { return false }
+                return !FileManager.default.fileExists(atPath: self.installedPath)
+            }
+            return
+        }
         let shellCmd = """
         rm -rf '\(installedPath)' && \
         killall -9 coreaudiod || true
         """
         runAdminScript(shellCmd, waitSeconds: 1.2, completion: completion)
+    }
+
+    /// Stops waiting for the macOS Installer. The user can press the button again.
+    func cancelWaitingForInstaller() {
+        guard isWaitingForInstaller else { return }
+        waitToken += 1
+        isWaitingForInstaller = false
+        isInstalling = false
+    }
+
+    /// Opens a package with the macOS Installer app. Then polls on a background queue
+    /// until `isDone` is true. The wait ends when:
+    /// - `isDone` is true (success),
+    /// - the Installer app quits and `isDone` is still false (the user closed it),
+    /// - the timeout passes, or the user calls `cancelWaitingForInstaller()`.
+    /// The main thread is never blocked.
+    private func runInstallerPackage(_ pkg: URL,
+                                     completion: @escaping (Bool) -> Void,
+                                     isDone: @escaping () -> Bool) {
+        isInstalling = true
+        isWaitingForInstaller = true
+        installError = nil
+        waitToken += 1
+        let token = waitToken
+
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.open([pkg], withApplicationAt: installerAppURL, configuration: config) { [weak self] app, error in
+            guard let self = self else { return }
+            if let error = error {
+                DispatchQueue.main.async {
+                    guard token == self.waitToken else { return }
+                    self.finishWait(success: false,
+                                    message: "Could not open the macOS Installer: \(error.localizedDescription)",
+                                    completion: completion)
+                }
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let deadline = Date().addingTimeInterval(self.installerWaitTimeout)
+                var installerQuit = false
+                while Date() < deadline {
+                    if token != self.waitToken { return }
+                    if isDone() {
+                        // The script of the package can still run. Give it time to end.
+                        Thread.sleep(forTimeInterval: 2.0)
+                        DispatchQueue.main.async {
+                            guard token == self.waitToken else { return }
+                            self.finishWait(success: true, message: nil, completion: completion)
+                        }
+                        return
+                    }
+                    if let app = app, app.isTerminated {
+                        // Check one more time. The files can appear just before the Installer quits.
+                        Thread.sleep(forTimeInterval: 1.5)
+                        if isDone() { continue }
+                        installerQuit = true
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: self.installerPollInterval)
+                }
+                DispatchQueue.main.async {
+                    guard token == self.waitToken else { return }
+                    if installerQuit {
+                        // The user closed the Installer. This is not an error.
+                        self.finishWait(success: false, message: nil, completion: completion)
+                    } else {
+                        self.finishWait(success: false,
+                                        message: "The install did not finish in time. Press the button to try again.",
+                                        completion: completion)
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishWait(success: Bool, message: String?, completion: @escaping (Bool) -> Void) {
+        isWaitingForInstaller = false
+        isInstalling = false
+        installError = success ? nil : message
+        completion(success)
     }
 
     /// Converts any macOS-readable audio file (.m4a Voice Memo, .wav, .mp3, .aiff, .caf)

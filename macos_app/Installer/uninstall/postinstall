@@ -1,0 +1,12 @@
+#!/bin/bash
+# Runs as root. Removes ClearMic.driver from the HAL folder.
+# Use fixed absolute paths only. Do not read input from the user or the environment.
+set -e
+
+DRIVER="/Library/Audio/Plug-Ins/HAL/ClearMic.driver"
+
+/bin/rm -rf "$DRIVER"
+
+# Restart coreaudiod so it unloads the driver. A failure here must not fail the uninstall.
+/usr/bin/killall -9 coreaudiod || true
+exit 0

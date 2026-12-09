@@ -91,13 +91,18 @@ struct SetupSheet: View {
                 title: "ClearMic virtual microphone",
                 subtitle: driverReady
                     ? "Installed and active in CoreAudio. Pick it as your microphone in calls."
-                    : "Installs the signed ClearMic.driver into CoreAudio. macOS asks for Touch ID or password once.",
+                    : "Installs the signed ClearMic.driver into CoreAudio. The macOS Installer opens and asks for Touch ID or your password.",
                 done: driverReady
             ) {
                 if installer.isInstalling {
-                    HStack(spacing: Space.s2) {
+                    HStack(spacing: Space.s3) {
                         ProgressView().controlSize(.small)
-                        Text("Installing").font(Typo.strong)
+                        Text(installer.isWaitingForInstaller ? "Waiting for Installer" : "Installing")
+                            .font(Typo.strong)
+                        if installer.isWaitingForInstaller {
+                            Button("Cancel") { installer.cancelWaitingForInstaller() }
+                                .buttonStyle(LinkButtonStyle())
+                        }
                     }
                     .frame(height: 32)
                 } else if driverReady {
@@ -111,20 +116,41 @@ struct SetupSheet: View {
                                 }
                             }
                             .buttonStyle(LinkButtonStyle())
-                        }
-                    }
-                } else {
-                    Button("Install virtual mic") {
-                        installer.installBundledDriver { ok in
-                            if ok {
-                                devices.refresh()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                            Button("Use the password prompt") {
+                                installer.uninstallDriver(usePasswordPrompt: true) { _ in
                                     devices.refresh()
                                 }
                             }
+                            .buttonStyle(LinkButtonStyle())
+                            .help("Remove the driver with the macOS password prompt instead of the Installer.")
                         }
                     }
-                    .buttonStyle(ActionButtonStyle(micGranted ? .primary : .secondary))
+                } else {
+                    HStack(spacing: Space.s3) {
+                        Button("Install virtual mic") {
+                            installer.installBundledDriver { ok in
+                                if ok {
+                                    devices.refresh()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                        devices.refresh()
+                                    }
+                                }
+                            }
+                        }
+                        .buttonStyle(ActionButtonStyle(micGranted ? .primary : .secondary))
+                        Button("Use the password prompt") {
+                            installer.installBundledDriver(usePasswordPrompt: true) { ok in
+                                if ok {
+                                    devices.refresh()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                        devices.refresh()
+                                    }
+                                }
+                            }
+                        }
+                        .buttonStyle(LinkButtonStyle())
+                        .help("Install with the macOS password prompt instead of the Installer.")
+                    }
                 }
             }
 

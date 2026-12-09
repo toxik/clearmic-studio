@@ -8,6 +8,9 @@ CONTENTS="$APP_DIR/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
 DRIVER_DIR="$RESOURCES/ClearMic.driver"
+APP_VERSION="1.0"
+PKG_ID_INSTALL="com.okanerturan.clearmic-studio.driver-install"
+PKG_ID_UNINSTALL="com.okanerturan.clearmic-studio.driver-uninstall"
 
 # Auto-detect Developer ID Application signing identity (or override via CLEARMIC_SIGN_ID)
 if [ -n "${CLEARMIC_SIGN_ID:-}" ]; then
@@ -19,7 +22,7 @@ fi
 
 # Ensure native C++ Accelerate vDSP / NEON DSP library is built
 if [ ! -f "$ROOT/engine/libnative_dsp.dylib" ]; then
-    echo "[build] 0/4 Compiling native Apple Accelerate vDSP + NEON DSP library..."
+    echo "[build] 0/5 Compiling native Apple Accelerate vDSP + NEON DSP library..."
     clang++ -std=c++20 -O3 -mcpu=native -ffast-math -shared -fPIC \
       -framework Accelerate "$ROOT/engine/native_dsp.cpp" \
       -o "$ROOT/engine/libnative_dsp.dylib"
@@ -28,7 +31,7 @@ fi
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS" "$RESOURCES" "$DRIVER_DIR/Contents/MacOS"
 
-echo "[build] 1/4 Compiling native CoreAudio HAL driver (ClearMic.driver)..."
+echo "[build] 1/5 Compiling native CoreAudio HAL driver (ClearMic.driver)..."
 clang -O3 -arch arm64 -bundle \
   -Wall -Wextra \
   "$ROOT/macos_app/Driver/ClearMicDriver.c" \
@@ -43,7 +46,38 @@ else
     codesign --force --sign - "$DRIVER_DIR"
 fi
 
-echo "[build] 2/4 Compiling native SwiftUI + CoreAudio ClearMic Studio binary..."
+# Build flat installer packages. The macOS Installer app opens them and its
+# admin prompt accepts Touch ID. The packages are not signed.
+echo "[build] 1b/5 Building driver installer packages (pkgbuild)..."
+PKG_WORK="$(mktemp -d "${TMPDIR:-/tmp}/clearmic-pkg.XXXXXX")"
+trap 'rm -rf "$PKG_WORK"' EXIT
+mkdir -p "$PKG_WORK/root"
+# ditto keeps the code signature and skips extended attributes.
+ditto --norsrc --noextattr "$DRIVER_DIR" "$PKG_WORK/root/ClearMic.driver"
+pkgbuild --analyze --root "$PKG_WORK/root" "$PKG_WORK/components.plist" >/dev/null \
+  || { echo "[build] ERROR: pkgbuild --analyze failed" >&2; exit 1; }
+# Install in the fixed folder. Do not let Installer move or skip the bundle.
+plutil -replace 0.BundleIsRelocatable -bool NO "$PKG_WORK/components.plist"
+plutil -replace 0.BundleIsVersionChecked -bool NO "$PKG_WORK/components.plist"
+pkgbuild \
+  --root "$PKG_WORK/root" \
+  --component-plist "$PKG_WORK/components.plist" \
+  --install-location /Library/Audio/Plug-Ins/HAL \
+  --ownership recommended \
+  --identifier "$PKG_ID_INSTALL" \
+  --version "$APP_VERSION" \
+  --scripts "$SCRIPT_DIR/Installer/install" \
+  "$RESOURCES/ClearMic-Install.pkg" \
+  || { echo "[build] ERROR: pkgbuild failed for ClearMic-Install.pkg" >&2; exit 1; }
+pkgbuild \
+  --nopayload \
+  --identifier "$PKG_ID_UNINSTALL" \
+  --version "$APP_VERSION" \
+  --scripts "$SCRIPT_DIR/Installer/uninstall" \
+  "$RESOURCES/ClearMic-Uninstall.pkg" \
+  || { echo "[build] ERROR: pkgbuild failed for ClearMic-Uninstall.pkg" >&2; exit 1; }
+
+echo "[build] 2/5 Compiling native SwiftUI + CoreAudio ClearMic Studio binary..."
 swiftc \
   -O \
   -parse-as-library \
@@ -56,7 +90,7 @@ swiftc \
   -framework AudioToolbox \
   -o "$MACOS/ClearMicStudio"
 
-echo "[build] 3/4 Generating crisp macOS app icon (.icns)..."
+echo "[build] 3/5 Generating crisp macOS app icon (.icns)..."
 ICONSET="/tmp/ClearMicIcon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
@@ -140,8 +174,10 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+plutil -replace CFBundleVersion -string "$APP_VERSION" "$CONTENTS/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$APP_VERSION" "$CONTENTS/Info.plist"
 
-echo "[build] 4/4 Signing with: $SIGN_ID"
+echo "[build] 5/5 Signing with: $SIGN_ID"
 if [ "$SIGN_ID" != "-" ]; then
     codesign --force --sign "$SIGN_ID" --timestamp --options runtime \
       --entitlements "$ROOT/macos_app/entitlements.plist" "$APP_DIR"

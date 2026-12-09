@@ -1,0 +1,21 @@
+#!/bin/bash
+# Runs as root after the Installer app copies ClearMic.driver into the HAL folder.
+# Use fixed absolute paths only. Do not read input from the user or the environment.
+set -e
+
+DRIVER="/Library/Audio/Plug-Ins/HAL/ClearMic.driver"
+
+if [ ! -d "$DRIVER" ]; then
+    echo "ClearMic.driver is missing after the copy." >&2
+    exit 1
+fi
+
+# Remove AppleDouble files if the payload extraction made any. They would break the code signature.
+/usr/bin/find "$DRIVER" -name '._*' -type f -delete || true
+
+/usr/sbin/chown -R root:wheel "$DRIVER"
+/bin/chmod -R a+rX "$DRIVER"
+
+# Restart coreaudiod so it loads the driver. A failure here must not fail the install.
+/usr/bin/killall -9 coreaudiod || true
+exit 0

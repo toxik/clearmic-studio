@@ -24,7 +24,7 @@ Instead of relying on cloud APIs or heavy PyTorch pipelines, ClearMic Studio run
 - **Locks onto *your* voice:** Enrolls a 5-second voice print directly from your microphone — or by dragging & dropping an `.m4a`/`.wav` Voice Memo — and suppresses other people speaking in the same room via **STFT-fused multi-pass VoxLock** (1, 2, or 3 passes at a constant **24 ms** algorithmic delay).
 - **Handles irregular real-world noise:** Runs **Inworld Realtime 48 kHz** denoising ahead of target-speaker extraction, removing clattering dishes, typing, street traffic, café chatter, and room reverb (`23.9 dB` irregular noise reduction, `0.993` clean-voice fidelity under `-2.5 dB` SNR stress tests).
 - **Real 48 kHz voice highs, 0 ms extra delay:** Preserves your microphone's real `7.2–24 kHz` vocal air using a native C++ `vDSP_biquad` crossover gated causally by your target-to-total vocal envelope ratio — paired with a zero-latency **Broadcast Studio EQ** (warmth, boxy-mud cut, presence, air) and soft-knee leveler.
-- **Guided Setup & Bundled Virtual Mic (`ClearMic.driver`):** No BlackHole, no Homebrew, no Terminal setup. On first launch, ClearMic Studio's native macOS setup assistant walks through Microphone permission, one-click Touch ID installation (and uninstall) of the signed CoreAudio HAL driver, and voice-print enrollment. macOS never hijacks your speakers (`DeviceCanBeDefaultDevice = 0` on output).
+- **Guided Setup & Bundled Virtual Mic (`ClearMic.driver`):** No BlackHole, no Homebrew, no Terminal setup. On first launch, ClearMic Studio's native macOS setup assistant walks through Microphone permission, one-click installation (and uninstall) through the macOS Installer, which accepts Touch ID or your admin password, of the signed CoreAudio HAL driver, and voice-print enrollment. macOS never hijacks your speakers (`DeviceCanBeDefaultDevice = 0` on output).
 - **Built-in 5-second Sound Check:** Record 5 seconds of your live processed voice and hear it played straight back before joining a call.
 
 ---
@@ -107,7 +107,7 @@ make dmg          # optional: build signed drag-to-Applications dist/ClearMic-St
 
 ### 3. First-time setup inside ClearMic Studio
 1. **Allow microphone** — click **Allow microphone** in the Setup sheet (or open System Settings → Privacy & Security → Microphone directly from the app).
-2. **Install virtual mic** — click **Install virtual mic**; macOS prompts once for your Touch ID / admin password, installs `ClearMic.driver` into `/Library/Audio/Plug-Ins/HAL/`, and reloads `coreaudiod`. (You can also uninstall it anytime from **Setup**.)
+2. **Install virtual mic** — click **Install virtual mic**. The macOS Installer opens and asks for Touch ID or your admin password. It installs `ClearMic.driver` into `/Library/Audio/Plug-Ins/HAL/` and reloads `coreaudiod`. If the Installer does not work for you, click **Use the password prompt** to use the older password dialog. (You can also uninstall it anytime from **Setup**.)
 3. **Target voice print** — click **Record 5s** and speak naturally alone, or drag & drop an existing `.m4a` / `.wav` Voice Memo onto the card (saved to `~/Library/Application Support/ClearMic Studio/voice_print_16k.wav`).
 4. Click **Start live mic**, test yourself with **Run sound check**, and choose **`ClearMic Virtual Mic`** as your microphone in Zoom, Google Meet, or Discord.
 

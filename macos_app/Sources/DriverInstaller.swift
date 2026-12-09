@@ -9,6 +9,11 @@ import Foundation
 /// AppleScript password prompt instead.
 /// The class also converts dropped Voice Memos (.m4a/.wav/.mp3/.flac) with the macOS
 /// afconvert tool and opens System Settings panes.
+/// Holds the last driver fingerprint between polls. Only the polling queue uses it.
+private final class FingerprintBox {
+    var value: String?
+}
+
 final class DriverInstaller: ObservableObject {
     @Published var isInstalling: Bool = false
     @Published var isImportingVoice: Bool = false
@@ -97,9 +102,23 @@ final class DriverInstaller: ObservableObject {
         if !usePasswordPrompt, let pkg = bundledPackageURL(installPkgName) {
             let expected = bundledDriverVersion
             let before = installedFingerprint()
+            // The package script removes the old driver first, so the folder can be missing for
+            // a short time. A missing folder never counts as done. The driver counts as installed
+            // only when its files are complete, it is new, and it did not change between two polls.
+            let lastSeen = FingerprintBox()
             runInstallerPackage(pkg, completion: completion) { [weak self] in
-                guard let self = self, FileManager.default.fileExists(atPath: self.installedPath) else { return false }
-                return self.installedDriverVersion == expected && self.installedFingerprint() != before
+                guard let self = self else { return false }
+                let fm = FileManager.default
+                guard fm.fileExists(atPath: self.installedPath),
+                      fm.fileExists(atPath: self.installedPath + "/Contents/MacOS/ClearMic"),
+                      self.installedDriverVersion == expected,
+                      let now = self.installedFingerprint(),
+                      now != before else {
+                    lastSeen.value = nil
+                    return false
+                }
+                defer { lastSeen.value = now }
+                return lastSeen.value == now
             }
             return
         }

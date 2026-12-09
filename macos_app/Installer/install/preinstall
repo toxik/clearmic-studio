@@ -1,0 +1,10 @@
+#!/bin/bash
+# Runs as root before the Installer app copies ClearMic.driver into the HAL folder.
+# Removes an old driver so no stale files stay. Does not restart coreaudiod.
+# Use fixed absolute paths only. Do not read input from the user or the environment.
+set -e
+
+DRIVER="/Library/Audio/Plug-Ins/HAL/ClearMic.driver"
+
+/bin/rm -rf "$DRIVER"
+exit 0

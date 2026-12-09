@@ -138,19 +138,27 @@ struct ContentView: View {
                 bypassed: isRunning && bypass,
                 idleDelay: selectedPreset.delayText(parallel: parallelModels)
             )
-            devicesSection
-            modeSection
-            toneSection
-            VoicePrintSection(
-                daemon: daemon,
-                bridge: bridge,
-                installer: installer,
-                hasInput: selectedInputID != 0,
-                onRecord: startEnroll,
-                onChooseFile: chooseVoiceFile
-            )
-            performanceSection
-            appSection
+            // Only the sections below the meter card scroll. The meters stay outside the
+            // ScrollView, so a meter update never redraws the scrolled content.
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 20) {
+                    devicesSection
+                    modeSection
+                    toneSection
+                    VoicePrintSection(
+                        daemon: daemon,
+                        bridge: bridge,
+                        installer: installer,
+                        hasInput: selectedInputID != 0,
+                        onRecord: startEnroll,
+                        onChooseFile: chooseVoiceFile
+                    )
+                    performanceSection
+                    appSection
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minHeight: 160)
         }
         .padding(.horizontal, Space.s5)
         .padding(.top, Space.s2)

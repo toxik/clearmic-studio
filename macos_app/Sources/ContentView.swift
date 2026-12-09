@@ -91,6 +91,7 @@ struct ContentView: View {
         self.daemon = daemon
         self.bridge = bridge
         self.dropController = dropController
+        _autoLive = StateObject(wrappedValue: AutoLiveMicController(bridge: bridge, daemon: daemon, installer: installer))
     }
 
     @State private var selectedInputID: AudioDeviceID = 0
@@ -110,6 +111,8 @@ struct ContentView: View {
     @AppStorage("largeBlocks") private var largeBlocks: Bool = false
     @AppStorage("keepGPUFast") private var keepGPUFast: Bool = false
     @AppStorage("parallelModels") private var parallelModels: Bool = false
+    @AppStorage("autoLiveMic") private var autoLiveMic: Bool = false
+    @StateObject private var autoLive: AutoLiveMicController
     @AppStorage(CoreAudioBridge.spareMaxKey) private var spareMaxMs: Int = CoreAudioBridge.spareMaxDefaultMs
 
     @State private var isRunning: Bool = false
@@ -184,6 +187,9 @@ struct ContentView: View {
             installer.refreshMicStatus()
             selectDefaultDevices()
             daemon.start()
+            autoLive.inputDeviceID = { selectedInputID }
+            autoLive.pushConfig = { pushConfig() }
+            autoLive.setEnabled(autoLiveMic)
             dropController.onDropStarted = {
                 installer.isImportingVoice = true
                 installer.installError = nil
@@ -208,6 +214,8 @@ struct ContentView: View {
             installer.refreshMicStatus()
             devices.refresh()
         }
+        .onChange(of: autoLiveMic) { autoLive.setEnabled(autoLiveMic) }
+        .onChange(of: selectedInputID) { autoLive.prerequisitesChanged() }
         .onChange(of: devices.inputDevices) { selectDefaultDevices() }
         .onChange(of: devices.outputDevices) { selectDefaultDevices() }
         .onReceive(bridge.$isRunning) { isRunning = $0 }
@@ -486,6 +494,22 @@ struct ContentView: View {
             .controlSize(.small)
             .onChange(of: parallelModels) { pushConfig() }
             .help("The voice lock gets the microphone audio, and not the output of the noise model. The delay is then the larger of the two model delays, not their sum. This has no effect on Denoise Only.")
+            Toggle(isOn: $autoLiveMic) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Start the live mic when an app uses the virtual mic").font(Typo.strong)
+                    Text("Stops 5 seconds after the app stops. A live mic that you start stays on.")
+                        .font(Typo.caption)
+                        .foregroundStyle(Palette.muted)
+                    if autoLiveMic && !autoLive.statusText.isEmpty {
+                        Text(autoLive.statusText)
+                            .font(Typo.caption)
+                            .foregroundStyle(Palette.accent)
+                    }
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .help("The app starts the live mic with the private driver feed only. The voice never goes to the speakers. It uses the microphone and the engine only while an app uses the virtual mic.")
             Toggle(isOn: $largeBlocks) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Use 40 ms blocks").font(Typo.strong)
@@ -670,9 +694,11 @@ struct ContentView: View {
 
     private func toggleLive() {
         if bridge.isRunning {
+            autoLive.userStopped()
             bridge.stop()
             daemon.resetStream()
         } else if let sock = daemon.socketPath {
+            autoLive.userStarted()
             pushConfig()
             bridge.start(inputDeviceID: selectedInputID, outputDeviceID: selectedOutputID, socketPath: sock)
         }

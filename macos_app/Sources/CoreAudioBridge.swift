@@ -136,6 +136,12 @@ final class CoreAudioBridge: ObservableObject {
         return (readCFNumber(dev, CoreAudioBridge.feedSelVersion) ?? 0) >= Int(CoreAudioBridge.feedProtocolVersion)
     }
 
+    /// True if the device is the ClearMic driver and it has the private feed.
+    func supportsFeedDevice(_ dev: AudioDeviceID) -> Bool { supportsFeed(dev) }
+
+    /// True while an automatic restart waits to run. Read it on the main thread only.
+    var isRestarting: Bool { restartPending }
+
     /// Number of samples that wait in the driver feed ring, or nil if the driver does not answer.
     private func feedLevel(_ dev: AudioDeviceID) -> Int? {
         readCFNumber(dev, CoreAudioBridge.feedSelLevel)
